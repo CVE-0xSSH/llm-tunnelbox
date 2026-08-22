@@ -1,4 +1,5 @@
-"""tunnelbox CLI implementation -- see pyproject.toml for the `tunnelbox` entry point."""
+#!/usr/bin/env python3
+"""tunnelbox -- thin wrapper around runpodctl for the llm-tunnelbox project."""
 import argparse
 import json
 import os
@@ -229,6 +230,17 @@ def cmd_create(cfg, args):
     print(f"Pod created and SSH-reachable: {pod_id}", file=sys.stderr)
     print(json.dumps(out, indent=2))
 
+    if args.model:
+        print(file=sys.stderr)
+        print(f"Pulling {args.model} on pod {pod_id}...", file=sys.stderr)
+        code = _pull_model(cfg, pod_id, args.model)
+        if code != 0:
+            print(
+                f"Warning: pod is up, but pulling '{args.model}' failed (exit {code}). "
+                f"Run 'tunnelbox pull {args.model}' to retry.",
+                file=sys.stderr,
+            )
+
 
 def cmd_start(cfg, args):
     run(["runpodctl", "pod", "start", resolve_id(args.id)], capture=False)
@@ -339,9 +351,9 @@ def cmd_connect(cfg, args):
         "-L", f"{local_port}:127.0.0.1:{remote_port}",
         "-i", cfg["TUNNELBOX_SSH_KEY"], "-p", str(port), f"root@{host}",
     ]
-    # os.execvp replaces this process image (same PID) with ssh -- so the
-    # pid recorded above stays valid whether this runs in the foreground
-    # or backgrounded with `&`.
+    # os.execvp replaces this process image (same PID) with ssh -- exactly
+    # like the old `exec ssh ...` in bash, so the pid recorded above stays
+    # valid whether this runs in the foreground or backgrounded with `&`.
     os.execvp("ssh", ssh_cmd)
 
 
@@ -385,13 +397,17 @@ def cmd_disconnect(cfg, args):
         print(f"No tunnel found matching '{target}'.", file=sys.stderr)
 
 
+def _pull_model(cfg, pod_id, model):
+    host, port = fetch_ssh_endpoint(pod_id)
+    cmd = ssh_command(cfg, host, port, [f"ollama pull {model}"])
+    result = run(cmd, capture=False, check=False)
+    return result.returncode
+
+
 def cmd_pull(cfg, args):
     pod_id = resolve_id(args.id)
     print(f"Pulling {args.model} on pod {pod_id}...", file=sys.stderr)
-    host, port = fetch_ssh_endpoint(pod_id)
-    cmd = ssh_command(cfg, host, port, [f"ollama pull {args.model}"])
-    result = run(cmd, capture=False, check=False)
-    sys.exit(result.returncode)
+    sys.exit(_pull_model(cfg, pod_id, args.model))
 
 
 def cmd_models(cfg, args):
@@ -426,7 +442,9 @@ def build_parser():
     sub = p.add_subparsers(dest="command")
 
     sub.add_parser("setup")
-    sub.add_parser("create")
+
+    sp = sub.add_parser("create")
+    sp.add_argument("--model", default=None, help="pull this model immediately once the pod is SSH-reachable")
 
     for name in ("start", "stop", "status", "connect"):
         sp = sub.add_parser(name)

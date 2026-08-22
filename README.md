@@ -123,6 +123,8 @@ tunnelbox connect &               # opens 127.0.0.1:11435 -> pod's Ollama
 tunnelbox pull qwen3-coder:30b    # or any other model name
 ```
 
+If you already know which model you want, `tunnelbox create --model qwen3-coder:30b` pulls it for you right after the pod comes up, so you can skip the separate `pull` call above. It's entirely optional -- plain `tunnelbox create` still gives you an empty pod with nothing preinstalled, same as before.
+
 ### 7. Point your client at it
 
 `http://127.0.0.1:11435` — see [OpenCode](#opencode) below.
@@ -150,7 +152,7 @@ tunnelbox destroy   # terminates the pod, wipes /workspace
 | Command | What it does |
 |---|---|
 | `tunnelbox setup` | Create (or reuse) the RunPod Template for the configured image |
-| `tunnelbox create` | Create a pod from the template, block until SSH is reachable |
+| `tunnelbox create [--model <model>]` | Create a pod from the template, block until SSH is reachable; with `--model`, pulls it right after |
 | `tunnelbox start [id]` | Start a stopped pod (tracked id if omitted) |
 | `tunnelbox stop [id]` | Stop a running pod (keeps `/workspace`) |
 | `tunnelbox status [id]` | Show status and cost/hr |
@@ -179,7 +181,7 @@ Each `tunnelbox connect` you run is tracked as its own tunnel, independent of po
 | tunnelbox command | Underlying runpodctl call |
 |---|---|
 | `tunnelbox setup` | `runpodctl template create --name ... --image ... --ports "22/tcp" --port-labels "22=ssh" --env '{"PUBLIC_KEY":"..."}' --container-disk-in-gb ... --volume-in-gb ... --volume-mount-path /workspace` |
-| `tunnelbox create` | `runpodctl pod create --template-id <id> --gpu-id "..." --cloud-type SECURE --wait` |
+| `tunnelbox create [--model <model>]` | `runpodctl pod create --template-id <id> --gpu-id "..." --cloud-type SECURE --wait`, then `ollama pull <model>` over SSH if `--model` was given |
 | `tunnelbox pods` | `runpodctl pod list -a` |
 | `tunnelbox connect` | `ssh -L 11435:127.0.0.1:11434 root@<pod-ip> -p <pod-port>` (endpoint from `runpodctl ssh info`) |
 | `tunnelbox pull <model>` | `ollama pull <model>` over that same SSH connection |
