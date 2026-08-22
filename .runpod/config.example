@@ -10,6 +10,10 @@ LLM_LAB_TEMPLATE_ID=your-template-id
 LLM_LAB_TEMPLATE_NAME=ollama-runpod-tunnel
 
 LLM_LAB_GPU_ID="NVIDIA GeForce RTX 3090"
+
+# SECURE (default): RunPod-operated T3/T4 data centers, higher reliability.
+# COMMUNITY: vetted individual providers over a peer-to-peer network, cheaper
+# but with more variable availability. Same SSH hardening either way.
 LLM_LAB_CLOUD_TYPE=SECURE
 LLM_LAB_CONTAINER_DISK_GB=20
 LLM_LAB_VOLUME_GB=100

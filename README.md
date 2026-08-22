@@ -80,8 +80,9 @@ cp .runpod/config.example .runpod/config
 #   LLM_LAB_IMAGE   -> defaults to ghcr.io/cve-0xssh/ollama-runpod-tunnel:latest,
 #                      the image this repo publishes. Point it at your own
 #                      build instead if you want to customize the image.
-#   LLM_LAB_SSH_KEY -> path to your ed25519 key (default: ~/.ssh/id_ed25519)
-#   LLM_LAB_GPU_ID  -> GPU to request (default: RTX 3090)
+#   LLM_LAB_SSH_KEY   -> path to your ed25519 key (default: ~/.ssh/id_ed25519)
+#   LLM_LAB_GPU_ID    -> GPU to request (default: RTX 3090)
+#   LLM_LAB_CLOUD_TYPE -> SECURE (default) or COMMUNITY, see Cost notes below
 
 scripts/llm-lab setup   # creates the RunPod Template once; safe to re-run
 ```
@@ -152,6 +153,7 @@ Commands that take `[id]` fall back to whichever pod id `llm-lab create` last wr
 - A `Running` pod bills GPU-hours whether or not you're actively using it — `stop` or `destroy` when you're not.
 - `stop` keeps `/workspace`, including the SSH host key identity — no "host key changed" warning on the next connect, though the public IP/port can still change (re-run `llm-lab connect`).
 - `destroy` wipes `/workspace` and the host identity — the next `create` starts from zero, which is expected: it's a genuinely new pod.
+- `LLM_LAB_CLOUD_TYPE=COMMUNITY` (default: `SECURE`) trades RunPod's own T3/T4 data centers for cheaper, vetted individual providers on a peer-to-peer network — lower price, more variable availability. Security posture is unaffected either way: it's set entirely by this image and entrypoint, not by who operates the physical machine.
 
 ## OpenCode
 
