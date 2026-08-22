@@ -1,8 +1,18 @@
 # Copy this to .runpod/config (gitignored) and fill in your own values.
-# LLM_LAB_TEMPLATE_ID: from `runpodctl template list --type user -o json`
+# Then: llm-lab setup && llm-lab create && llm-lab connect
+
+# Your published image (see README Quick Start / docs/quickstart.md).
+LLM_LAB_IMAGE=ghcr.io/your-user/ollama-runpod-tunnel:latest
+
+# Filled in automatically by `llm-lab setup` -- leave as-is.
 LLM_LAB_TEMPLATE_ID=your-template-id
+LLM_LAB_TEMPLATE_NAME=ollama-runpod-tunnel
+
 LLM_LAB_GPU_ID="NVIDIA GeForce RTX 3090"
 LLM_LAB_CLOUD_TYPE=SECURE
+LLM_LAB_CONTAINER_DISK_GB=20
+LLM_LAB_VOLUME_GB=100
+
 LLM_LAB_SSH_KEY=$HOME/.ssh/id_ed25519
 LLM_LAB_LOCAL_PORT=11435
 LLM_LAB_REMOTE_PORT=11434
