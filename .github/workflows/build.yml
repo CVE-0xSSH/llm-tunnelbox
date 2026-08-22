@@ -11,7 +11,7 @@ permissions:
   packages: write
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/ollama-runpod-tunnel
+  IMAGE: ghcr.io/${{ github.repository_owner }}/llm-tunnelbox
 
 jobs:
   build-and-push:

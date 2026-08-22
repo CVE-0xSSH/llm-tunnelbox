@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# llm-lab -- thin wrapper around runpodctl for the ollama-runpod-tunnel pod.
+# tunnelbox -- thin wrapper around runpodctl for the llm-tunnelbox project.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,14 +11,14 @@ mkdir -p "$STATE_DIR"
 # shellcheck source=/dev/null
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
 
-LLM_LAB_GPU_ID="${LLM_LAB_GPU_ID:-NVIDIA GeForce RTX 3090}"
-LLM_LAB_CLOUD_TYPE="${LLM_LAB_CLOUD_TYPE:-SECURE}"
-LLM_LAB_SSH_KEY="${LLM_LAB_SSH_KEY:-$HOME/.ssh/id_ed25519}"
-LLM_LAB_LOCAL_PORT="${LLM_LAB_LOCAL_PORT:-11435}"
-LLM_LAB_REMOTE_PORT="${LLM_LAB_REMOTE_PORT:-11434}"
-LLM_LAB_TEMPLATE_NAME="${LLM_LAB_TEMPLATE_NAME:-ollama-runpod-tunnel}"
-LLM_LAB_CONTAINER_DISK_GB="${LLM_LAB_CONTAINER_DISK_GB:-20}"
-LLM_LAB_VOLUME_GB="${LLM_LAB_VOLUME_GB:-100}"
+TUNNELBOX_GPU_ID="${TUNNELBOX_GPU_ID:-NVIDIA GeForce RTX 3090}"
+TUNNELBOX_CLOUD_TYPE="${TUNNELBOX_CLOUD_TYPE:-SECURE}"
+TUNNELBOX_SSH_KEY="${TUNNELBOX_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+TUNNELBOX_LOCAL_PORT="${TUNNELBOX_LOCAL_PORT:-11435}"
+TUNNELBOX_REMOTE_PORT="${TUNNELBOX_REMOTE_PORT:-11434}"
+TUNNELBOX_TEMPLATE_NAME="${TUNNELBOX_TEMPLATE_NAME:-llm-tunnelbox}"
+TUNNELBOX_CONTAINER_DISK_GB="${TUNNELBOX_CONTAINER_DISK_GB:-20}"
+TUNNELBOX_VOLUME_GB="${TUNNELBOX_VOLUME_GB:-100}"
 
 need() { command -v "$1" >/dev/null || { echo "missing dependency: $1" >&2; exit 1; }; }
 need runpodctl
@@ -33,7 +33,7 @@ resolve_id() {
     id="$(tracked_id || true)"
   fi
   if [ -z "$id" ]; then
-    echo "No pod id given and none tracked in $POD_ID_FILE. Run 'llm-lab create' or pass an id explicitly." >&2
+    echo "No pod id given and none tracked in $POD_ID_FILE. Run 'tunnelbox create' or pass an id explicitly." >&2
     exit 1
   fi
   echo "$id"
@@ -46,7 +46,7 @@ fetch_ssh_endpoint() {
   SSH_HOST="$(echo "$info" | jq -r '.ip')"
   SSH_PORT="$(echo "$info" | jq -r '.port')"
   if [ -z "$SSH_HOST" ] || [ "$SSH_HOST" = "null" ]; then
-    echo "No public IP/port yet -- is the pod Running? Check with 'llm-lab status'." >&2
+    echo "No public IP/port yet -- is the pod Running? Check with 'tunnelbox status'." >&2
     exit 1
   fi
 }
@@ -56,7 +56,7 @@ ssh_to() {
   shift
   fetch_ssh_endpoint "$id"
   ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-    -i "$LLM_LAB_SSH_KEY" -p "$SSH_PORT" "root@${SSH_HOST}" "$@"
+    -i "$TUNNELBOX_SSH_KEY" -p "$SSH_PORT" "root@${SSH_HOST}" "$@"
 }
 
 # Idempotently create (or reuse) the RunPod Template for our image, and save
@@ -64,49 +64,49 @@ ssh_to() {
 # normally requires -- doing it here means the whole lifecycle, from a fresh
 # clone to a running pod, never needs the dashboard.
 cmd_setup() {
-  local image="${LLM_LAB_IMAGE:?Set LLM_LAB_IMAGE in $CONFIG_FILE, e.g. ghcr.io/you/ollama-runpod-tunnel:latest}"
-  local pubkey_file="${LLM_LAB_SSH_KEY}.pub"
+  local image="${TUNNELBOX_IMAGE:?Set TUNNELBOX_IMAGE in $CONFIG_FILE, e.g. ghcr.io/you/llm-tunnelbox:latest}"
+  local pubkey_file="${TUNNELBOX_SSH_KEY}.pub"
   [ -f "$pubkey_file" ] || { echo "Public key not found: $pubkey_file" >&2; exit 1; }
 
-  if [ -n "${LLM_LAB_TEMPLATE_ID:-}" ] && [ "$LLM_LAB_TEMPLATE_ID" != "your-template-id" ]; then
-    if runpodctl template get "$LLM_LAB_TEMPLATE_ID" >/dev/null 2>&1; then
-      echo "Template already set up: $LLM_LAB_TEMPLATE_ID" >&2
+  if [ -n "${TUNNELBOX_TEMPLATE_ID:-}" ] && [ "$TUNNELBOX_TEMPLATE_ID" != "your-template-id" ]; then
+    if runpodctl template get "$TUNNELBOX_TEMPLATE_ID" >/dev/null 2>&1; then
+      echo "Template already set up: $TUNNELBOX_TEMPLATE_ID" >&2
       return 0
     fi
   fi
 
-  echo "Creating RunPod template '$LLM_LAB_TEMPLATE_NAME' from $image..." >&2
+  echo "Creating RunPod template '$TUNNELBOX_TEMPLATE_NAME' from $image..." >&2
   local pubkey env_json out id
   pubkey="$(cat "$pubkey_file")"
   env_json="$(jq -n --arg k "$pubkey" '{PUBLIC_KEY: $k}')"
   out="$(runpodctl template create \
-    --name "$LLM_LAB_TEMPLATE_NAME" \
+    --name "$TUNNELBOX_TEMPLATE_NAME" \
     --image "$image" \
     --ports "22/tcp" \
     --port-labels "22=ssh" \
     --env "$env_json" \
-    --container-disk-in-gb "$LLM_LAB_CONTAINER_DISK_GB" \
-    --volume-in-gb "$LLM_LAB_VOLUME_GB" \
+    --container-disk-in-gb "$TUNNELBOX_CONTAINER_DISK_GB" \
+    --volume-in-gb "$TUNNELBOX_VOLUME_GB" \
     --volume-mount-path /workspace \
     -o json)"
   id="$(echo "$out" | jq -r '.id')"
 
-  if grep -q '^LLM_LAB_TEMPLATE_ID=' "$CONFIG_FILE" 2>/dev/null; then
-    sed -i "s/^LLM_LAB_TEMPLATE_ID=.*/LLM_LAB_TEMPLATE_ID=$id/" "$CONFIG_FILE"
+  if grep -q '^TUNNELBOX_TEMPLATE_ID=' "$CONFIG_FILE" 2>/dev/null; then
+    sed -i "s/^TUNNELBOX_TEMPLATE_ID=.*/TUNNELBOX_TEMPLATE_ID=$id/" "$CONFIG_FILE"
   else
-    echo "LLM_LAB_TEMPLATE_ID=$id" >> "$CONFIG_FILE"
+    echo "TUNNELBOX_TEMPLATE_ID=$id" >> "$CONFIG_FILE"
   fi
   echo "Template created and saved to $CONFIG_FILE: $id" >&2
 }
 
 cmd_create() {
-  : "${LLM_LAB_TEMPLATE_ID:?No template configured. Run 'llm-lab setup' first.}"
-  echo "Creating pod from template $LLM_LAB_TEMPLATE_ID on $LLM_LAB_GPU_ID ($LLM_LAB_CLOUD_TYPE)..." >&2
+  : "${TUNNELBOX_TEMPLATE_ID:?No template configured. Run 'tunnelbox setup' first.}"
+  echo "Creating pod from template $TUNNELBOX_TEMPLATE_ID on $TUNNELBOX_GPU_ID ($TUNNELBOX_CLOUD_TYPE)..." >&2
   local out id
   out="$(runpodctl pod create \
-    --template-id "$LLM_LAB_TEMPLATE_ID" \
-    --gpu-id "$LLM_LAB_GPU_ID" \
-    --cloud-type "$LLM_LAB_CLOUD_TYPE" \
+    --template-id "$TUNNELBOX_TEMPLATE_ID" \
+    --gpu-id "$TUNNELBOX_GPU_ID" \
+    --cloud-type "$TUNNELBOX_CLOUD_TYPE" \
     --wait -o json)"
   id="$(echo "$out" | jq -r '.id')"
   echo "$id" > "$POD_ID_FILE"
@@ -128,18 +128,18 @@ cmd_connect() {
   id="$(resolve_id "${1:-}")"
   echo "Fetching SSH endpoint for $id..." >&2
   fetch_ssh_endpoint "$id"
-  echo "Tunnel: 127.0.0.1:${LLM_LAB_LOCAL_PORT} -> ${SSH_HOST}:${SSH_PORT} -> 127.0.0.1:${LLM_LAB_REMOTE_PORT}" >&2
+  echo "Tunnel: 127.0.0.1:${TUNNELBOX_LOCAL_PORT} -> ${SSH_HOST}:${SSH_PORT} -> 127.0.0.1:${TUNNELBOX_REMOTE_PORT}" >&2
   echo "Ctrl+C to stop the tunnel." >&2
   exec ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
     -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-    -L "${LLM_LAB_LOCAL_PORT}:127.0.0.1:${LLM_LAB_REMOTE_PORT}" \
-    -i "$LLM_LAB_SSH_KEY" -p "$SSH_PORT" "root@${SSH_HOST}"
+    -L "${TUNNELBOX_LOCAL_PORT}:127.0.0.1:${TUNNELBOX_REMOTE_PORT}" \
+    -i "$TUNNELBOX_SSH_KEY" -p "$SSH_PORT" "root@${SSH_HOST}"
 }
 
 # Quickly try a different model without touching any config: pulls it
 # straight on the pod over SSH (the download happens pod-side either way).
 cmd_pull() {
-  local model="${1:?Usage: llm-lab pull <model> [pod-id]}"
+  local model="${1:?Usage: tunnelbox pull <model> [pod-id]}"
   local id
   id="$(resolve_id "${2:-}")"
   echo "Pulling $model on pod $id..." >&2
@@ -172,14 +172,14 @@ cmd_destroy() {
 
 usage() {
   cat >&2 <<EOF
-Usage: llm-lab <command> [args]
+Usage: tunnelbox <command> [args]
 
   setup             create (or reuse) the RunPod Template for this image
   create            create a new pod from the template, wait for SSH
   start [id]        start a stopped pod (tracked id if none given)
   stop [id]         stop a running pod
   status [id]       show desiredStatus/runtimeStatus/cost
-  connect [id]      open the SSH tunnel (127.0.0.1:\$LLM_LAB_LOCAL_PORT -> Ollama)
+  connect [id]      open the SSH tunnel (127.0.0.1:\$TUNNELBOX_LOCAL_PORT -> Ollama)
   pull <model> [id] ollama pull <model> on the pod
   models [id]       list models already on the pod
   ssh [cmd...]      run a command on the tracked pod (or open a shell)
