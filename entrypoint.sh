@@ -16,17 +16,25 @@ printf '%s\n' "$PUBKEY" > /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
 
 # 2. sshd runtime dir + host keys.
-# Generated once into /workspace (persistent storage) so they survive a
-# Stop -> Start of the same pod, not just regenerated (and flagged as
-# "changed") on every restart. A fresh set is expected on Destroy -> Recreate,
-# since that's genuinely a new host.
+# sshd refuses to load a private key that isn't tightly permissioned, and
+# /workspace's network filesystem doesn't reliably preserve chmod 600 (seen
+# in practice: keys came back as 0666 and sshd exited with "bad permissions").
+# So the live keys stay in /etc/ssh (a normal local filesystem, where chmod
+# actually sticks), and a backup copy lives in /workspace purely to restore
+# the same identity on the next start -- avoiding "host key changed"
+# warnings across a Stop -> Start. A fresh identity is expected on
+# Destroy -> Recreate, since that's genuinely a new host.
 mkdir -p /run/sshd
-# Must match the HostKey paths in config/sshd_config.
-HOSTKEY_DIR=/workspace/ssh_host_keys
-mkdir -p "$HOSTKEY_DIR"
-[ -f "$HOSTKEY_DIR/ssh_host_ed25519_key" ] || ssh-keygen -q -t ed25519 -N "" -f "$HOSTKEY_DIR/ssh_host_ed25519_key"
-[ -f "$HOSTKEY_DIR/ssh_host_rsa_key" ] || ssh-keygen -q -t rsa -b 4096 -N "" -f "$HOSTKEY_DIR/ssh_host_rsa_key"
-chmod 600 "$HOSTKEY_DIR"/ssh_host_*_key
+BACKUP_DIR=/workspace/ssh_host_keys
+mkdir -p "$BACKUP_DIR"
+
+if [ -f "$BACKUP_DIR/ssh_host_ed25519_key" ] && [ -f "$BACKUP_DIR/ssh_host_rsa_key" ]; then
+  cp "$BACKUP_DIR/ssh_host_ed25519_key" "$BACKUP_DIR/ssh_host_rsa_key" /etc/ssh/
+else
+  ssh-keygen -A >/dev/null
+  cp /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_rsa_key "$BACKUP_DIR/"
+fi
+chmod 600 /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_rsa_key
 
 # 3. models dir (works whether /workspace is a Volume Disk or a Network Volume)
 mkdir -p "${OLLAMA_MODELS:-/workspace/ollama/models}"
