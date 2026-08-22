@@ -4,8 +4,12 @@
 Port 22
 AddressFamily inet
 
-HostKey /etc/ssh/ssh_host_rsa_key
-HostKey /etc/ssh/ssh_host_ed25519_key
+
+# Host keys live on /workspace (persistent storage), not on the container disk,
+# so they survive a Stop -> Start of the same pod instead of being regenerated
+# (and re-triggering "host key changed" warnings) on every restart.
+HostKey /workspace/ssh_host_keys/ssh_host_rsa_key
+HostKey /workspace/ssh_host_keys/ssh_host_ed25519_key
 
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes

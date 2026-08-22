@@ -15,9 +15,18 @@ fi
 printf '%s\n' "$PUBKEY" > /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
 
-# 2. sshd runtime dir + host keys (generated once, persist on the pod's own disk)
+# 2. sshd runtime dir + host keys.
+# Generated once into /workspace (persistent storage) so they survive a
+# Stop -> Start of the same pod, not just regenerated (and flagged as
+# "changed") on every restart. A fresh set is expected on Destroy -> Recreate,
+# since that's genuinely a new host.
 mkdir -p /run/sshd
-ssh-keygen -A >/dev/null
+# Must match the HostKey paths in config/sshd_config.
+HOSTKEY_DIR=/workspace/ssh_host_keys
+mkdir -p "$HOSTKEY_DIR"
+[ -f "$HOSTKEY_DIR/ssh_host_ed25519_key" ] || ssh-keygen -q -t ed25519 -N "" -f "$HOSTKEY_DIR/ssh_host_ed25519_key"
+[ -f "$HOSTKEY_DIR/ssh_host_rsa_key" ] || ssh-keygen -q -t rsa -b 4096 -N "" -f "$HOSTKEY_DIR/ssh_host_rsa_key"
+chmod 600 "$HOSTKEY_DIR"/ssh_host_*_key
 
 # 3. models dir (works whether /workspace is a Volume Disk or a Network Volume)
 mkdir -p "${OLLAMA_MODELS:-/workspace/ollama/models}"
