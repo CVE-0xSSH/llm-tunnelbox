@@ -187,7 +187,15 @@ def fetch_ssh_endpoint(pod_id):
 
 def ssh_command(cfg, host, port, extra_args):
     return [
-        "ssh", "-o", "StrictHostKeyChecking=accept-new",
+        "ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
+        # Restrict to key-based auth only. Some distros (Debian/Kali among
+        # them) enable GSSAPIAuthentication by default in /etc/ssh/ssh_config;
+        # that negotiation happens before publickey is even tried and can
+        # touch the controlling terminal in ways BatchMode alone doesn't
+        # suppress. We only ever authenticate with TUNNELBOX_SSH_KEY, so
+        # nothing else should be attempted regardless of the client's
+        # system-wide ssh_config defaults.
+        "-o", "PreferredAuthentications=publickey", "-o", "GSSAPIAuthentication=no",
         "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
         "-i", cfg["TUNNELBOX_SSH_KEY"], "-p", str(port), f"root@{host}",
         *extra_args,
@@ -369,6 +377,11 @@ def cmd_connect(cfg, args):
 
     ssh_cmd = [
         "ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "BatchMode=yes",
+        # See the matching comment in ssh_command() -- restrict to key-only
+        # auth so a client-side ssh_config default (e.g. Debian/Kali's
+        # GSSAPIAuthentication yes) can never get a chance to touch the tty.
+        "-o", "PreferredAuthentications=publickey", "-o", "GSSAPIAuthentication=no",
         "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
         "-L", f"{local_port}:127.0.0.1:{remote_port}",
         "-i", cfg["TUNNELBOX_SSH_KEY"], "-p", str(port), f"root@{host}",
@@ -384,6 +397,13 @@ def cmd_connect(cfg, args):
     # sidesteps this in both foreground and backgrounded use -- Ctrl+C
     # still works in the foreground case, since SIGINT delivery depends on
     # the process group owning the terminal, not on what stdin points to.
+    #
+    # This alone isn't enough, though: an encrypted private key makes ssh
+    # prompt for its passphrase by opening /dev/tty directly, which bypasses
+    # this redirect entirely and can trigger the exact same SIGTTOU freeze.
+    # BatchMode=yes (set on ssh_cmd above) rules that out -- ssh never
+    # attempts any interactive prompt, so an unusable key fails fast with a
+    # clear error in the log instead of hanging silently in the background.
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     devnull_fd = os.open(os.devnull, os.O_RDONLY)
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
