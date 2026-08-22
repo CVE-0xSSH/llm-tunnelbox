@@ -22,7 +22,8 @@ COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
 ENV OLLAMA_HOST=127.0.0.1:11434 \
-    OLLAMA_MODELS=/workspace/ollama/models
+    OLLAMA_MODELS=/workspace/ollama/models \
+    OLLAMA_CONTEXT_LENGTH=32768
 
 # Only SSH is meant to be reachable from outside the pod.
 # Ollama's port is intentionally NOT declared here.

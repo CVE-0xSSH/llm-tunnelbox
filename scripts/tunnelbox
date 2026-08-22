@@ -1,204 +1,486 @@
-#!/usr/bin/env bash
-# tunnelbox -- thin wrapper around runpodctl for the llm-tunnelbox project.
-set -euo pipefail
+#!/usr/bin/env python3
+"""tunnelbox -- thin wrapper around runpodctl for the llm-tunnelbox project."""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STATE_DIR="$REPO_DIR/.runpod"
-CONFIG_FILE="$STATE_DIR/config"
-POD_ID_FILE="$STATE_DIR/pod_id"
+REPO_DIR = Path(__file__).resolve().parent.parent
+STATE_DIR = REPO_DIR / ".runpod"
+CONFIG_FILE = STATE_DIR / "config"
+POD_ID_FILE = STATE_DIR / "pod_id"
+TUNNELS_FILE = STATE_DIR / "tunnels.json"
 
-mkdir -p "$STATE_DIR"
-# shellcheck source=/dev/null
-[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
-
-TUNNELBOX_GPU_ID="${TUNNELBOX_GPU_ID:-NVIDIA GeForce RTX 3090}"
-TUNNELBOX_CLOUD_TYPE="${TUNNELBOX_CLOUD_TYPE:-SECURE}"
-TUNNELBOX_SSH_KEY="${TUNNELBOX_SSH_KEY:-$HOME/.ssh/id_ed25519}"
-TUNNELBOX_LOCAL_PORT="${TUNNELBOX_LOCAL_PORT:-11435}"
-TUNNELBOX_REMOTE_PORT="${TUNNELBOX_REMOTE_PORT:-11434}"
-TUNNELBOX_TEMPLATE_NAME="${TUNNELBOX_TEMPLATE_NAME:-llm-tunnelbox}"
-TUNNELBOX_CONTAINER_DISK_GB="${TUNNELBOX_CONTAINER_DISK_GB:-20}"
-TUNNELBOX_VOLUME_GB="${TUNNELBOX_VOLUME_GB:-100}"
-
-need() { command -v "$1" >/dev/null || { echo "missing dependency: $1" >&2; exit 1; }; }
-need runpodctl
-need jq
-need ssh
-
-tracked_id() { [ -f "$POD_ID_FILE" ] && cat "$POD_ID_FILE"; }
-
-resolve_id() {
-  local id="${1:-}"
-  if [ -z "$id" ]; then
-    id="$(tracked_id || true)"
-  fi
-  if [ -z "$id" ]; then
-    echo "No pod id given and none tracked in $POD_ID_FILE. Run 'tunnelbox create' or pass an id explicitly." >&2
-    exit 1
-  fi
-  echo "$id"
+DEFAULTS = {
+    "TUNNELBOX_GPU_ID": "NVIDIA GeForce RTX 3090",
+    "TUNNELBOX_CLOUD_TYPE": "SECURE",
+    "TUNNELBOX_SSH_KEY": str(Path.home() / ".ssh" / "id_ed25519"),
+    "TUNNELBOX_LOCAL_PORT": "11435",
+    "TUNNELBOX_REMOTE_PORT": "11434",
+    "TUNNELBOX_TEMPLATE_NAME": "llm-tunnelbox",
+    "TUNNELBOX_CONTAINER_DISK_GB": "20",
+    "TUNNELBOX_VOLUME_GB": "100",
 }
 
-# Sets SSH_HOST / SSH_PORT for the given pod id, or exits with a clear error.
-fetch_ssh_endpoint() {
-  local id="$1" info
-  info="$(runpodctl ssh info "$id" -o json)"
-  SSH_HOST="$(echo "$info" | jq -r '.ip')"
-  SSH_PORT="$(echo "$info" | jq -r '.port')"
-  if [ -z "$SSH_HOST" ] || [ "$SSH_HOST" = "null" ]; then
-    echo "No public IP/port yet -- is the pod Running? Check with 'tunnelbox status'." >&2
-    exit 1
-  fi
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def need(binary):
+    if shutil.which(binary) is None:
+        die(f"missing dependency: {binary}")
+
+
+def load_config():
+    """Config file values override any pre-existing env vars of the same
+    name (matching the old bash script's `source config` behavior);
+    DEFAULTS fill in anything still unset."""
+    cfg = dict(os.environ)
+    if CONFIG_FILE.exists():
+        for raw in CONFIG_FILE.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            cfg[key] = os.path.expandvars(value)
+    for key, default in DEFAULTS.items():
+        cfg.setdefault(key, default)
+    return cfg
+
+
+def update_config_value(key, value):
+    lines = CONFIG_FILE.read_text().splitlines() if CONFIG_FILE.exists() else []
+    for i, line in enumerate(lines):
+        if line.startswith(f"{key}="):
+            lines[i] = f"{key}={value}"
+            break
+    else:
+        lines.append(f"{key}={value}")
+    CONFIG_FILE.write_text("\n".join(lines) + "\n")
+
+
+def run(cmd, capture=True, check=True, input_text=None):
+    """Run a subprocess. capture=False streams stdio through (for
+    interactive ssh / long-running ollama pull output)."""
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=capture,
+            text=True,
+            input=input_text,
+            check=False,
+        )
+    except FileNotFoundError as e:
+        die(f"command not found: {e.filename}")
+    if check and result.returncode != 0:
+        if capture:
+            sys.stderr.write(result.stderr or "")
+        die(f"command failed ({result.returncode}): {' '.join(cmd)}", result.returncode)
+    return result
+
+
+def run_json(cmd):
+    result = run(cmd)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        die(f"expected JSON from: {' '.join(cmd)}\ngot: {result.stdout[:500]}")
+
+
+def print_table(headers, rows):
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(str(cell)))
+    def fmt(row):
+        return "  ".join(str(c).ljust(widths[i]) for i, c in enumerate(row))
+    print(fmt(headers))
+    for row in rows:
+        print(fmt(row))
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def load_tunnels():
+    if not TUNNELS_FILE.exists():
+        return []
+    try:
+        return json.loads(TUNNELS_FILE.read_text())
+    except json.JSONDecodeError:
+        return []
+
+
+def save_tunnels(tunnels):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    TUNNELS_FILE.write_text(json.dumps(tunnels, indent=2) + "\n")
+
+
+def prune_tunnels():
+    tunnels = [t for t in load_tunnels() if pid_alive(t["pid"])]
+    save_tunnels(tunnels)
+    return tunnels
+
+
+def record_tunnel(pid, pod_id, local_port, remote_port):
+    tunnels = prune_tunnels()
+    tunnels.append({"pid": pid, "pod_id": pod_id, "local_port": local_port, "remote_port": remote_port})
+    save_tunnels(tunnels)
+
+
+def resolve_id(explicit_id):
+    if explicit_id:
+        return explicit_id
+    if POD_ID_FILE.exists():
+        tracked = POD_ID_FILE.read_text().strip()
+        if tracked:
+            return tracked
+    die(f"No pod id given and none tracked in {POD_ID_FILE}. Run 'tunnelbox create' or pass an id explicitly.")
+
+
+def fetch_ssh_endpoint(pod_id):
+    info = run_json(["runpodctl", "ssh", "info", pod_id, "-o", "json"])
+    host = info.get("ip")
+    port = info.get("port")
+    if not host or host == "null":
+        die("No public IP/port yet -- is the pod Running? Check with 'tunnelbox status'.")
+    return host, port
+
+
+def ssh_command(cfg, host, port, extra_args):
+    return [
+        "ssh", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        "-i", cfg["TUNNELBOX_SSH_KEY"], "-p", str(port), f"root@{host}",
+        *extra_args,
+    ]
+
+
+# ---- commands ----
+
+def cmd_setup(cfg, args):
+    image = cfg.get("TUNNELBOX_IMAGE")
+    if not image:
+        die(f"Set TUNNELBOX_IMAGE in {CONFIG_FILE}, e.g. ghcr.io/you/llm-tunnelbox:latest")
+    pubkey_file = Path(cfg["TUNNELBOX_SSH_KEY"] + ".pub")
+    if not pubkey_file.exists():
+        die(f"Public key not found: {pubkey_file}")
+
+    template_id = cfg.get("TUNNELBOX_TEMPLATE_ID")
+    if template_id and template_id != "your-template-id":
+        check = run(["runpodctl", "template", "get", template_id], check=False)
+        if check.returncode == 0:
+            print(f"Template already set up: {template_id}", file=sys.stderr)
+            return
+
+    print(f"Creating RunPod template '{cfg['TUNNELBOX_TEMPLATE_NAME']}' from {image}...", file=sys.stderr)
+    pubkey = pubkey_file.read_text().strip()
+    env_json = json.dumps({"PUBLIC_KEY": pubkey})
+    out = run_json([
+        "runpodctl", "template", "create",
+        "--name", cfg["TUNNELBOX_TEMPLATE_NAME"],
+        "--image", image,
+        "--ports", "22/tcp",
+        "--port-labels", "22=ssh",
+        "--env", env_json,
+        "--container-disk-in-gb", cfg["TUNNELBOX_CONTAINER_DISK_GB"],
+        "--volume-in-gb", cfg["TUNNELBOX_VOLUME_GB"],
+        "--volume-mount-path", "/workspace",
+        "-o", "json",
+    ])
+    new_id = out["id"]
+    update_config_value("TUNNELBOX_TEMPLATE_ID", new_id)
+    print(f"Template created and saved to {CONFIG_FILE}: {new_id}", file=sys.stderr)
+
+
+def cmd_create(cfg, args):
+    template_id = cfg.get("TUNNELBOX_TEMPLATE_ID")
+    if not template_id or template_id == "your-template-id":
+        die("No template configured. Run 'tunnelbox setup' first.")
+    print(f"Creating pod from template {template_id} on {cfg['TUNNELBOX_GPU_ID']} ({cfg['TUNNELBOX_CLOUD_TYPE']})...", file=sys.stderr)
+    out = run_json([
+        "runpodctl", "pod", "create",
+        "--template-id", template_id,
+        "--gpu-id", cfg["TUNNELBOX_GPU_ID"],
+        "--cloud-type", cfg["TUNNELBOX_CLOUD_TYPE"],
+        "--wait", "-o", "json",
+    ])
+    pod_id = out["id"]
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    POD_ID_FILE.write_text(pod_id)
+    print(f"Pod created and SSH-reachable: {pod_id}", file=sys.stderr)
+    print(json.dumps(out, indent=2))
+
+
+def cmd_start(cfg, args):
+    run(["runpodctl", "pod", "start", resolve_id(args.id)], capture=False)
+
+
+def cmd_stop(cfg, args):
+    run(["runpodctl", "pod", "stop", resolve_id(args.id)], capture=False)
+
+
+def cmd_status(cfg, args):
+    pod_id = resolve_id(args.id)
+    out = run_json(["runpodctl", "pod", "get", pod_id, "-o", "json"])
+    fields = ["id", "name", "desiredStatus", "runtimeStatus", "costPerHr", "uptimeSeconds"]
+    print(json.dumps({k: out.get(k) for k in fields}, indent=2))
+
+
+def cmd_pods(cfg, args):
+    pods = run_json(["runpodctl", "pod", "list", "-a", "-o", "json"])
+    rows = [
+        [p.get("id"), p.get("name"), p.get("desiredStatus"), p.get("runtimeStatus"), p.get("costPerHr", "-")]
+        for p in pods
+    ]
+    print_table(["ID", "NAME", "DESIRED", "RUNTIME", "$/HR"], rows)
+
+
+def cmd_gpus(cfg, args):
+    modeltag = args.model
+    if ":" in modeltag:
+        model, tag = modeltag.split(":", 1)
+    else:
+        model, tag = modeltag, "latest"
+
+    if args.vram_gb is not None:
+        required_gb = args.vram_gb
+    else:
+        url = f"https://registry.ollama.ai/v2/library/{model}/manifests/{tag}"
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                manifest = json.loads(resp.read())
+        except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
+            die(
+                f"Couldn't auto-detect the size of '{modeltag}' from registry.ollama.ai.\n"
+                f"Check https://ollama.com/library/{model} for the tag, or pass it manually:\n"
+                f"  tunnelbox gpus {modeltag} --vram-gb <N>"
+            )
+        layers = manifest.get("layers", []) or []
+        total_bytes = sum(
+            layer.get("size", 0) for layer in layers
+            if layer.get("mediaType") == "application/vnd.ollama.image.model"
+        )
+        if not total_bytes:
+            die(
+                f"Couldn't auto-detect the size of '{modeltag}' from registry.ollama.ai.\n"
+                f"Check https://ollama.com/library/{model} for the tag, or pass it manually:\n"
+                f"  tunnelbox gpus {modeltag} --vram-gb <N>"
+            )
+        # weights size + ~20% headroom for context/KV cache, rounded up
+        required_gb = int((total_bytes / 1073741824) * 1.2 + 0.999)
+
+    print(f"Estimated VRAM for {modeltag}: ~{required_gb} GB (weights + context headroom)", file=sys.stderr)
+    print(file=sys.stderr)
+
+    gpus = run_json(["runpodctl", "gpu", "list", "--include-unavailable", "-o", "json"])
+    candidates = []
+    for g in gpus:
+        if g.get("memoryInGb", 0) < required_gb:
+            continue
+        secure = g.get("securePricePerHr")
+        community = g.get("communityPricePerHr")
+        if secure is not None and community is not None:
+            price, cloud = (secure, "SECURE") if secure <= community else (community, "COMMUNITY")
+        elif secure is not None:
+            price, cloud = secure, "SECURE"
+        elif community is not None:
+            price, cloud = community, "COMMUNITY"
+        else:
+            continue
+        candidates.append((price, cloud, g))
+
+    candidates.sort(key=lambda c: c[0])
+    rows = [
+        [g["gpuId"], g["memoryInGb"], price, cloud, "yes" if g.get("available") else "NO", g.get("stockStatus", "-")]
+        for price, cloud, g in candidates
+    ]
+    print_table(["GPU_ID", "VRAM_GB", "$/HR", "CLOUD", "AVAILABLE", "STOCK"], rows)
+    print(file=sys.stderr)
+    print("Set TUNNELBOX_GPU_ID and TUNNELBOX_CLOUD_TYPE in .runpod/config from the row you want.", file=sys.stderr)
+
+
+def cmd_connect(cfg, args):
+    pod_id = resolve_id(args.id)
+    print(f"Fetching SSH endpoint for {pod_id}...", file=sys.stderr)
+    host, port = fetch_ssh_endpoint(pod_id)
+    local_port = cfg["TUNNELBOX_LOCAL_PORT"]
+    remote_port = cfg["TUNNELBOX_REMOTE_PORT"]
+    print(f"Tunnel: 127.0.0.1:{local_port} -> {host}:{port} -> 127.0.0.1:{remote_port}", file=sys.stderr)
+    print("Ctrl+C to stop, or run with '&' and stop later with 'tunnelbox disconnect'.", file=sys.stderr)
+
+    record_tunnel(os.getpid(), pod_id, local_port, remote_port)
+
+    ssh_cmd = [
+        "ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        "-L", f"{local_port}:127.0.0.1:{remote_port}",
+        "-i", cfg["TUNNELBOX_SSH_KEY"], "-p", str(port), f"root@{host}",
+    ]
+    # os.execvp replaces this process image (same PID) with ssh -- exactly
+    # like the old `exec ssh ...` in bash, so the pid recorded above stays
+    # valid whether this runs in the foreground or backgrounded with `&`.
+    os.execvp("ssh", ssh_cmd)
+
+
+def cmd_tunnels(cfg, args):
+    tunnels = prune_tunnels()
+    if not tunnels:
+        print("No active tunnels.", file=sys.stderr)
+        return
+    rows = [[t["pid"], t["pod_id"], t["local_port"], t["remote_port"]] for t in tunnels]
+    print_table(["PID", "POD_ID", "LOCAL_PORT", "REMOTE_PORT"], rows)
+
+
+def cmd_disconnect(cfg, args):
+    tunnels = prune_tunnels()
+    if not tunnels:
+        print("No active tunnels.", file=sys.stderr)
+        return
+
+    target = args.target
+    if not target:
+        if len(tunnels) > 1:
+            print("More than one tunnel is running -- specify a pid or pod id:", file=sys.stderr)
+            cmd_tunnels(cfg, args)
+            sys.exit(1)
+        target = str(tunnels[0]["pid"])
+
+    remaining = []
+    matched = False
+    for t in tunnels:
+        if str(t["pid"]) == str(target) or t["pod_id"] == target:
+            try:
+                os.kill(t["pid"], 15)
+                print(f"Stopped tunnel pid {t['pid']} (pod {t['pod_id']}, port {t['local_port']}).", file=sys.stderr)
+            except ProcessLookupError:
+                print(f"pid {t['pid']} was already gone.", file=sys.stderr)
+            matched = True
+        else:
+            remaining.append(t)
+    save_tunnels(remaining)
+    if not matched:
+        print(f"No tunnel found matching '{target}'.", file=sys.stderr)
+
+
+def cmd_pull(cfg, args):
+    pod_id = resolve_id(args.id)
+    print(f"Pulling {args.model} on pod {pod_id}...", file=sys.stderr)
+    host, port = fetch_ssh_endpoint(pod_id)
+    cmd = ssh_command(cfg, host, port, [f"ollama pull {args.model}"])
+    result = run(cmd, capture=False, check=False)
+    sys.exit(result.returncode)
+
+
+def cmd_models(cfg, args):
+    pod_id = resolve_id(args.id)
+    host, port = fetch_ssh_endpoint(pod_id)
+    cmd = ssh_command(cfg, host, port, ["ollama list"])
+    result = run(cmd, capture=False, check=False)
+    sys.exit(result.returncode)
+
+
+def cmd_ssh(cfg, args):
+    pod_id = resolve_id(None)
+    host, port = fetch_ssh_endpoint(pod_id)
+    cmd = ssh_command(cfg, host, port, args.cmd)
+    result = run(cmd, capture=False, check=False)
+    sys.exit(result.returncode)
+
+
+def cmd_destroy(cfg, args):
+    pod_id = resolve_id(args.id)
+    ans = input(f"Terminate pod {pod_id}? This deletes everything in /workspace. [y/N] ")
+    if ans.strip().lower() != "y":
+        print("Aborted.", file=sys.stderr)
+        return
+    run(["runpodctl", "pod", "delete", pod_id], capture=False)
+    if POD_ID_FILE.exists():
+        POD_ID_FILE.unlink()
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="tunnelbox", add_help=True)
+    sub = p.add_subparsers(dest="command")
+
+    sub.add_parser("setup")
+    sub.add_parser("create")
+
+    for name in ("start", "stop", "status", "connect"):
+        sp = sub.add_parser(name)
+        sp.add_argument("id", nargs="?", default=None)
+
+    sub.add_parser("pods")
+
+    sp = sub.add_parser("gpus")
+    sp.add_argument("model")
+    sp.add_argument("--vram-gb", type=int, default=None)
+
+    sub.add_parser("tunnels")
+
+    sp = sub.add_parser("disconnect")
+    sp.add_argument("target", nargs="?", default=None)
+
+    sp = sub.add_parser("pull")
+    sp.add_argument("model")
+    sp.add_argument("id", nargs="?", default=None)
+
+    sp = sub.add_parser("models")
+    sp.add_argument("id", nargs="?", default=None)
+
+    sp = sub.add_parser("ssh")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    sp = sub.add_parser("destroy")
+    sp.add_argument("id", nargs="?", default=None)
+
+    return p
+
+
+COMMANDS = {
+    "setup": cmd_setup, "create": cmd_create, "start": cmd_start, "stop": cmd_stop,
+    "status": cmd_status, "pods": cmd_pods, "gpus": cmd_gpus, "connect": cmd_connect,
+    "tunnels": cmd_tunnels, "disconnect": cmd_disconnect, "pull": cmd_pull,
+    "models": cmd_models, "ssh": cmd_ssh, "destroy": cmd_destroy,
 }
 
-ssh_to() {
-  local id="$1"
-  shift
-  fetch_ssh_endpoint "$id"
-  ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-    -i "$TUNNELBOX_SSH_KEY" -p "$SSH_PORT" "root@${SSH_HOST}" "$@"
-}
 
-# Idempotently create (or reuse) the RunPod Template for our image, and save
-# its id into .runpod/config. This is the one manual step the RunPod UI
-# normally requires -- doing it here means the whole lifecycle, from a fresh
-# clone to a running pod, never needs the dashboard.
-cmd_setup() {
-  local image="${TUNNELBOX_IMAGE:?Set TUNNELBOX_IMAGE in $CONFIG_FILE, e.g. ghcr.io/you/llm-tunnelbox:latest}"
-  local pubkey_file="${TUNNELBOX_SSH_KEY}.pub"
-  [ -f "$pubkey_file" ] || { echo "Public key not found: $pubkey_file" >&2; exit 1; }
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help(sys.stderr)
+        sys.exit(1)
 
-  if [ -n "${TUNNELBOX_TEMPLATE_ID:-}" ] && [ "$TUNNELBOX_TEMPLATE_ID" != "your-template-id" ]; then
-    if runpodctl template get "$TUNNELBOX_TEMPLATE_ID" >/dev/null 2>&1; then
-      echo "Template already set up: $TUNNELBOX_TEMPLATE_ID" >&2
-      return 0
-    fi
-  fi
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    need("runpodctl")
+    need("ssh")
 
-  echo "Creating RunPod template '$TUNNELBOX_TEMPLATE_NAME' from $image..." >&2
-  local pubkey env_json out id
-  pubkey="$(cat "$pubkey_file")"
-  env_json="$(jq -n --arg k "$pubkey" '{PUBLIC_KEY: $k}')"
-  out="$(runpodctl template create \
-    --name "$TUNNELBOX_TEMPLATE_NAME" \
-    --image "$image" \
-    --ports "22/tcp" \
-    --port-labels "22=ssh" \
-    --env "$env_json" \
-    --container-disk-in-gb "$TUNNELBOX_CONTAINER_DISK_GB" \
-    --volume-in-gb "$TUNNELBOX_VOLUME_GB" \
-    --volume-mount-path /workspace \
-    -o json)"
-  id="$(echo "$out" | jq -r '.id')"
+    cfg = load_config()
+    COMMANDS[args.command](cfg, args)
 
-  if grep -q '^TUNNELBOX_TEMPLATE_ID=' "$CONFIG_FILE" 2>/dev/null; then
-    sed -i "s/^TUNNELBOX_TEMPLATE_ID=.*/TUNNELBOX_TEMPLATE_ID=$id/" "$CONFIG_FILE"
-  else
-    echo "TUNNELBOX_TEMPLATE_ID=$id" >> "$CONFIG_FILE"
-  fi
-  echo "Template created and saved to $CONFIG_FILE: $id" >&2
-}
 
-cmd_create() {
-  : "${TUNNELBOX_TEMPLATE_ID:?No template configured. Run 'tunnelbox setup' first.}"
-  echo "Creating pod from template $TUNNELBOX_TEMPLATE_ID on $TUNNELBOX_GPU_ID ($TUNNELBOX_CLOUD_TYPE)..." >&2
-  local out id
-  out="$(runpodctl pod create \
-    --template-id "$TUNNELBOX_TEMPLATE_ID" \
-    --gpu-id "$TUNNELBOX_GPU_ID" \
-    --cloud-type "$TUNNELBOX_CLOUD_TYPE" \
-    --wait -o json)"
-  id="$(echo "$out" | jq -r '.id')"
-  echo "$id" > "$POD_ID_FILE"
-  echo "Pod created and SSH-reachable: $id" >&2
-  echo "$out" | jq .
-}
-
-cmd_start() { runpodctl pod start "$(resolve_id "${1:-}")"; }
-cmd_stop()  { runpodctl pod stop  "$(resolve_id "${1:-}")"; }
-
-cmd_status() {
-  local id
-  id="$(resolve_id "${1:-}")"
-  runpodctl pod get "$id" -o json | jq '{id, name, desiredStatus, runtimeStatus, costPerHr, uptimeSeconds}'
-}
-
-cmd_connect() {
-  local id
-  id="$(resolve_id "${1:-}")"
-  echo "Fetching SSH endpoint for $id..." >&2
-  fetch_ssh_endpoint "$id"
-  echo "Tunnel: 127.0.0.1:${TUNNELBOX_LOCAL_PORT} -> ${SSH_HOST}:${SSH_PORT} -> 127.0.0.1:${TUNNELBOX_REMOTE_PORT}" >&2
-  echo "Ctrl+C to stop the tunnel." >&2
-  exec ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
-    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-    -L "${TUNNELBOX_LOCAL_PORT}:127.0.0.1:${TUNNELBOX_REMOTE_PORT}" \
-    -i "$TUNNELBOX_SSH_KEY" -p "$SSH_PORT" "root@${SSH_HOST}"
-}
-
-# Quickly try a different model without touching any config: pulls it
-# straight on the pod over SSH (the download happens pod-side either way).
-cmd_pull() {
-  local model="${1:?Usage: tunnelbox pull <model> [pod-id]}"
-  local id
-  id="$(resolve_id "${2:-}")"
-  echo "Pulling $model on pod $id..." >&2
-  ssh_to "$id" "ollama pull $model"
-}
-
-cmd_models() {
-  local id
-  id="$(resolve_id "${1:-}")"
-  ssh_to "$id" "ollama list"
-}
-
-cmd_ssh() {
-  local id
-  id="$(resolve_id "")"
-  ssh_to "$id" "$@"
-}
-
-cmd_destroy() {
-  local id
-  id="$(resolve_id "${1:-}")"
-  read -r -p "Terminate pod $id? This deletes everything in /workspace. [y/N] " ans
-  if [ "${ans:-}" != "y" ]; then
-    echo "Aborted." >&2
-    exit 0
-  fi
-  runpodctl pod delete "$id"
-  rm -f "$POD_ID_FILE"
-}
-
-usage() {
-  cat >&2 <<EOF
-Usage: tunnelbox <command> [args]
-
-  setup             create (or reuse) the RunPod Template for this image
-  create            create a new pod from the template, wait for SSH
-  start [id]        start a stopped pod (tracked id if none given)
-  stop [id]         stop a running pod
-  status [id]       show desiredStatus/runtimeStatus/cost
-  connect [id]      open the SSH tunnel (127.0.0.1:\$TUNNELBOX_LOCAL_PORT -> Ollama)
-  pull <model> [id] ollama pull <model> on the pod
-  models [id]       list models already on the pod
-  ssh [cmd...]      run a command on the tracked pod (or open a shell)
-  destroy [id]      terminate the pod (irreversibly deletes /workspace)
-
-Config: .runpod/config (copy from .runpod/config.example)
-EOF
-}
-
-case "${1:-}" in
-  setup)   cmd_setup ;;
-  create)  cmd_create ;;
-  start)   shift; cmd_start "${1:-}" ;;
-  stop)    shift; cmd_stop "${1:-}" ;;
-  status)  shift; cmd_status "${1:-}" ;;
-  connect) shift; cmd_connect "${1:-}" ;;
-  pull)    shift; cmd_pull "${1:-}" "${2:-}" ;;
-  models)  shift; cmd_models "${1:-}" ;;
-  ssh)     shift; cmd_ssh "$@" ;;
-  destroy) shift; cmd_destroy "${1:-}" ;;
-  *) usage; exit 1 ;;
-esac
+if __name__ == "__main__":
+    main()
