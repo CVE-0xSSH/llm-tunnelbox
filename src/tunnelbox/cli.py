@@ -112,13 +112,29 @@ def print_table(headers, rows):
 
 
 def pid_alive(pid):
+    """True if `pid` is a live process that is actually our ssh tunnel.
+
+    A plain "does this pid exist" check isn't enough: pids get recycled,
+    so a tunnel's ssh process can die and, later, an unrelated process
+    can reuse the exact same pid. Without confirming identity, we'd
+    treat that unrelated process as a live tunnel -- and worse, 'disconnect'
+    would send it SIGTERM. Where /proc is available (Linux), cross-check
+    the process name; elsewhere fall back to existence-only.
+    """
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+
+    comm_file = Path(f"/proc/{pid}/comm")
+    if comm_file.exists():
+        try:
+            return comm_file.read_text().strip() == "ssh"
+        except OSError:
+            return True  # couldn't verify -- assume alive rather than false-prune
+    return True  # no /proc (e.g. macOS) -- fall back to liveness-only check
 
 
 def load_tunnels():
@@ -141,9 +157,12 @@ def prune_tunnels():
     return tunnels
 
 
-def record_tunnel(pid, pod_id, local_port, remote_port):
+def record_tunnel(pid, pod_id, local_port, remote_port, log_path):
     tunnels = prune_tunnels()
-    tunnels.append({"pid": pid, "pod_id": pod_id, "local_port": local_port, "remote_port": remote_port})
+    tunnels.append({
+        "pid": pid, "pod_id": pod_id, "local_port": local_port,
+        "remote_port": remote_port, "log": str(log_path),
+    })
     save_tunnels(tunnels)
 
 
@@ -340,10 +359,13 @@ def cmd_connect(cfg, args):
     host, port = fetch_ssh_endpoint(pod_id)
     local_port = cfg["TUNNELBOX_LOCAL_PORT"]
     remote_port = cfg["TUNNELBOX_REMOTE_PORT"]
+    pid = os.getpid()
+    log_path = STATE_DIR / f"tunnel-{pid}.log"
     print(f"Tunnel: 127.0.0.1:{local_port} -> {host}:{port} -> 127.0.0.1:{remote_port}", file=sys.stderr)
+    print(f"ssh's own output goes to {log_path}, not this terminal.", file=sys.stderr)
     print("Ctrl+C to stop, or run with '&' and stop later with 'tunnelbox disconnect'.", file=sys.stderr)
 
-    record_tunnel(os.getpid(), pod_id, local_port, remote_port)
+    record_tunnel(pid, pod_id, local_port, remote_port, log_path)
 
     ssh_cmd = [
         "ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new",
@@ -351,6 +373,26 @@ def cmd_connect(cfg, args):
         "-L", f"{local_port}:127.0.0.1:{remote_port}",
         "-i", cfg["TUNNELBOX_SSH_KEY"], "-p", str(port), f"root@{host}",
     ]
+
+    # Detach stdio from the controlling terminal before exec. A backgrounded
+    # ssh ('tunnelbox connect &') that still writes to the tty can get
+    # stopped by the shell with SIGTTOU (or SIGTTIN on a stdin read) the
+    # moment it tries -- e.g. a "permanently added to known hosts" notice.
+    # A stopped-not-dead process still looks "alive" to ps/pid_alive, but
+    # never finishes setting up (or keeps serving) the port forward, which
+    # looks exactly like a hung tunnel. Redirecting stdio to a real file
+    # sidesteps this in both foreground and backgrounded use -- Ctrl+C
+    # still works in the foreground case, since SIGINT delivery depends on
+    # the process group owning the terminal, not on what stdin points to.
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    os.dup2(devnull_fd, 0)
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(devnull_fd)
+    os.close(log_fd)
+
     # os.execvp replaces this process image (same PID) with ssh -- exactly
     # like the old `exec ssh ...` in bash, so the pid recorded above stays
     # valid whether this runs in the foreground or backgrounded with `&`.
@@ -362,8 +404,11 @@ def cmd_tunnels(cfg, args):
     if not tunnels:
         print("No active tunnels.", file=sys.stderr)
         return
-    rows = [[t["pid"], t["pod_id"], t["local_port"], t["remote_port"]] for t in tunnels]
-    print_table(["PID", "POD_ID", "LOCAL_PORT", "REMOTE_PORT"], rows)
+    rows = [
+        [t["pid"], t["pod_id"], t["local_port"], t["remote_port"], t.get("log", "-")]
+        for t in tunnels
+    ]
+    print_table(["PID", "POD_ID", "LOCAL_PORT", "REMOTE_PORT", "LOG"], rows)
 
 
 def cmd_disconnect(cfg, args):
@@ -389,6 +434,9 @@ def cmd_disconnect(cfg, args):
                 print(f"Stopped tunnel pid {t['pid']} (pod {t['pod_id']}, port {t['local_port']}).", file=sys.stderr)
             except ProcessLookupError:
                 print(f"pid {t['pid']} was already gone.", file=sys.stderr)
+            log = t.get("log")
+            if log:
+                Path(log).unlink(missing_ok=True)
             matched = True
         else:
             remaining.append(t)
