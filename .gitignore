@@ -21,6 +21,8 @@ dist/
 build/
 *.egg-info/
 .venv/
+__pycache__/
+*.pyc
 
 # --- OS / editors ---
 .DS_Store
