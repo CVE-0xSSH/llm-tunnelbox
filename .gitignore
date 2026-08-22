@@ -9,7 +9,8 @@ id_rsa*
 !*.env.example
 
 # Local config with RunPod IDs/tokens (API key, network volume id, etc.)
-.runpod/
+.runpod/*
+!.runpod/config.example
 *.local.yml
 *.local.yaml
 *.local.json

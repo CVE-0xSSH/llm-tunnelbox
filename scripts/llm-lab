@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# llm-lab -- thin wrapper around runpodctl for the ollama-runpod-tunnel pod.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE_DIR="$REPO_DIR/.runpod"
+CONFIG_FILE="$STATE_DIR/config"
+POD_ID_FILE="$STATE_DIR/pod_id"
+
+mkdir -p "$STATE_DIR"
+# shellcheck source=/dev/null
+[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+
+: "${LLM_LAB_TEMPLATE_ID:?Set LLM_LAB_TEMPLATE_ID in $CONFIG_FILE (copy .runpod/config.example)}"
+LLM_LAB_GPU_ID="${LLM_LAB_GPU_ID:-NVIDIA GeForce RTX 3090}"
+LLM_LAB_CLOUD_TYPE="${LLM_LAB_CLOUD_TYPE:-SECURE}"
+LLM_LAB_SSH_KEY="${LLM_LAB_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+LLM_LAB_LOCAL_PORT="${LLM_LAB_LOCAL_PORT:-11435}"
+LLM_LAB_REMOTE_PORT="${LLM_LAB_REMOTE_PORT:-11434}"
+
+need() { command -v "$1" >/dev/null || { echo "missing dependency: $1" >&2; exit 1; }; }
+need runpodctl
+need jq
+need ssh
+
+tracked_id() { [ -f "$POD_ID_FILE" ] && cat "$POD_ID_FILE"; }
+
+resolve_id() {
+  local id="${1:-}"
+  if [ -z "$id" ]; then
+    id="$(tracked_id || true)"
+  fi
+  if [ -z "$id" ]; then
+    echo "No pod id given and none tracked in $POD_ID_FILE. Run 'llm-lab create' or pass an id explicitly." >&2
+    exit 1
+  fi
+  echo "$id"
+}
+
+cmd_create() {
+  echo "Creating pod from template $LLM_LAB_TEMPLATE_ID on $LLM_LAB_GPU_ID ($LLM_LAB_CLOUD_TYPE)..." >&2
+  local out id
+  out="$(runpodctl pod create \
+    --template-id "$LLM_LAB_TEMPLATE_ID" \
+    --gpu-id "$LLM_LAB_GPU_ID" \
+    --cloud-type "$LLM_LAB_CLOUD_TYPE" \
+    --wait -o json)"
+  id="$(echo "$out" | jq -r '.id')"
+  echo "$id" > "$POD_ID_FILE"
+  echo "Pod created and SSH-reachable: $id" >&2
+  echo "$out" | jq .
+}
+
+cmd_start() {
+  runpodctl pod start "$(resolve_id "${1:-}")"
+}
+
+cmd_stop() {
+  runpodctl pod stop "$(resolve_id "${1:-}")"
+}
+
+cmd_status() {
+  local id
+  id="$(resolve_id "${1:-}")"
+  runpodctl pod get "$id" -o json | jq '{id, name, desiredStatus, runtimeStatus, costPerHr, uptimeSeconds}'
+}
+
+cmd_connect() {
+  local id
+  id="$(resolve_id "${1:-}")"
+  echo "Fetching SSH endpoint for $id..." >&2
+  local info host port
+  info="$(runpodctl ssh info "$id" -o json)"
+  host="$(echo "$info" | jq -r '.ip')"
+  port="$(echo "$info" | jq -r '.port')"
+  if [ -z "$host" ] || [ "$host" = "null" ]; then
+    echo "No public IP/port yet -- is the pod Running? Check with 'llm-lab status'." >&2
+    exit 1
+  fi
+
+  echo "Tunnel: 127.0.0.1:${LLM_LAB_LOCAL_PORT} -> ${host}:${port} -> 127.0.0.1:${LLM_LAB_REMOTE_PORT}" >&2
+  echo "Ctrl+C to stop the tunnel." >&2
+  exec ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -L "${LLM_LAB_LOCAL_PORT}:127.0.0.1:${LLM_LAB_REMOTE_PORT}" \
+    -i "$LLM_LAB_SSH_KEY" -p "$port" "root@${host}"
+}
+
+cmd_destroy() {
+  local id
+  id="$(resolve_id "${1:-}")"
+  read -r -p "Terminate pod $id? This deletes everything in /workspace. [y/N] " ans
+  if [ "${ans:-}" != "y" ]; then
+    echo "Aborted." >&2
+    exit 0
+  fi
+  runpodctl pod delete "$id"
+  rm -f "$POD_ID_FILE"
+}
+
+usage() {
+  cat >&2 <<EOF
+Usage: llm-lab <command> [pod-id]
+
+  create   create a new pod from the configured template, wait for SSH
+  start    start a stopped pod (uses the tracked id if none given)
+  stop     stop a running pod
+  status   show desiredStatus/runtimeStatus/cost
+  connect  open the SSH tunnel (127.0.0.1:\$LLM_LAB_LOCAL_PORT -> Ollama)
+  destroy  terminate the pod (irreversibly deletes /workspace)
+
+Config: .runpod/config (copy from .runpod/config.example)
+EOF
+}
+
+case "${1:-}" in
+  create)  cmd_create ;;
+  start)   shift; cmd_start "${1:-}" ;;
+  stop)    shift; cmd_stop "${1:-}" ;;
+  status)  shift; cmd_status "${1:-}" ;;
+  connect) shift; cmd_connect "${1:-}" ;;
+  destroy) shift; cmd_destroy "${1:-}" ;;
+  *) usage; exit 1 ;;
+esac
