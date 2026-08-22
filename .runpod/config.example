@@ -1,8 +1,9 @@
 # Copy this to .runpod/config (gitignored) and fill in your own values.
 # Then: llm-lab setup && llm-lab create && llm-lab connect
 
-# Your published image (see README Quick Start / docs/quickstart.md).
-LLM_LAB_IMAGE=ghcr.io/your-user/ollama-runpod-tunnel:latest
+# Defaults to the image this repo publishes. Point it at your own build
+# instead if you want to customize the image (see README Quick Start).
+LLM_LAB_IMAGE=ghcr.io/cve-0xssh/ollama-runpod-tunnel:latest
 
 # Filled in automatically by `llm-lab setup` -- leave as-is.
 LLM_LAB_TEMPLATE_ID=your-template-id

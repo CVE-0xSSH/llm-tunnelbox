@@ -15,11 +15,13 @@ ollama-runpod-tunnel removes that trade-off. It provisions a GPU pod where Ollam
 ```mermaid
 flowchart TB
     subgraph local["Local machine"]
-        clients["AI coding clients<br/>OpenCode · Claude Code · others"]
-        tools["MCP servers · Skills · dev tools"]
+        subgraph harness["AI coding harness (OpenCode, Claude Code, ...)"]
+            agents["Agents · MCP servers · Skills · dev tools"]
+        end
+        api["Direct API access<br/>curl · any OpenAI-compatible client"]
         endpoint["http://127.0.0.1:11435"]
-        clients --- tools
-        clients --> endpoint
+        harness --> endpoint
+        api --> endpoint
     end
 
     endpoint -->|"encrypted SSH tunnel<br/>ssh -L 11435:127.0.0.1:11434"| internet(("Internet"))
@@ -36,7 +38,9 @@ flowchart TB
     internet --> ssh
 ```
 
-Everything on the local side — the client, MCPs, Skills, tools — runs on your own machine. RunPod is only the GPU inference backend, reached exclusively through the tunnel:
+Everything on the local side runs on your own machine, and it's not limited to one tool: the tunnel can be pointed at different AI coding harnesses, along with everything each one brings with it — agents, MCP servers, Skills. Not every harness connects the same way, though — some have specific requirements. OpenCode speaks the same OpenAI-compatible protocol Ollama exposes, so it connects directly with no extra setup, which is why it's the one we recommend and document here (see [OpenCode](#opencode) below). A harness built around a different protocol, like Claude Code, needs a small translation proxy in between.
+
+The project is just as compatible with direct API access, no harness involved: the tunnel exposes Ollama's API on `127.0.0.1:11435`, so `curl`, a script, or any OpenAI-compatible client can talk to it directly:
 
 ```text
 localhost:11435 → SSH tunnel → pod → 127.0.0.1:11434 → Ollama
@@ -63,17 +67,19 @@ Everything below goes through `scripts/llm-lab` and `runpodctl`.
 - [`runpodctl`](https://github.com/runpod/runpodctl): `wget -qO- cli.runpod.net | sudo bash`
 - `jq`
 - Your RunPod API key (`runpod.io/console/user/settings`), set via `export RUNPOD_API_KEY=...` or `runpodctl doctor`.
-- Docker, only if you're building your own image instead of using a published one.
+- Docker, only if you want to build your own image instead of the published one (see below).
 
 **One-time setup:**
 
 ```bash
-git clone <your-fork-or-this-repo>
+git clone https://github.com/CVE-0xSSH/ollama-runpod-tunnel.git
 cd ollama-runpod-tunnel
 
 cp .runpod/config.example .runpod/config
-# edit .runpod/config:
-#   LLM_LAB_IMAGE   -> the ghcr.io image to run (yours, or a published one)
+# edit .runpod/config if needed:
+#   LLM_LAB_IMAGE   -> defaults to ghcr.io/cve-0xssh/ollama-runpod-tunnel:latest,
+#                      the image this repo publishes. Point it at your own
+#                      build instead if you want to customize the image.
 #   LLM_LAB_SSH_KEY -> path to your ed25519 key (default: ~/.ssh/id_ed25519)
 #   LLM_LAB_GPU_ID  -> GPU to request (default: RTX 3090)
 
@@ -85,7 +91,7 @@ scripts/llm-lab setup   # creates the RunPod Template once; safe to re-run
 ```bash
 runpodctl template create \
   --name ollama-runpod-tunnel \
-  --image ghcr.io/you/ollama-runpod-tunnel:latest \
+  --image ghcr.io/cve-0xssh/ollama-runpod-tunnel:latest \
   --ports "22/tcp" \
   --port-labels "22=ssh" \
   --env '{"PUBLIC_KEY":"<contents of ~/.ssh/id_ed25519.pub>"}' \
