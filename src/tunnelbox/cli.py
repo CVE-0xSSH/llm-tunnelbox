@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""tunnelbox -- thin wrapper around runpodctl for the llm-tunnelbox project."""
+"""tunnelbox CLI implementation -- see pyproject.toml for the `tunnelbox` entry point."""
 import argparse
 import json
 import os
@@ -10,7 +9,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-REPO_DIR = Path(__file__).resolve().parent.parent
+# src/tunnelbox/cli.py -> src/tunnelbox -> src -> repo root
+REPO_DIR = Path(__file__).resolve().parent.parent.parent
 STATE_DIR = REPO_DIR / ".runpod"
 CONFIG_FILE = STATE_DIR / "config"
 POD_ID_FILE = STATE_DIR / "pod_id"
@@ -339,9 +339,9 @@ def cmd_connect(cfg, args):
         "-L", f"{local_port}:127.0.0.1:{remote_port}",
         "-i", cfg["TUNNELBOX_SSH_KEY"], "-p", str(port), f"root@{host}",
     ]
-    # os.execvp replaces this process image (same PID) with ssh -- exactly
-    # like the old `exec ssh ...` in bash, so the pid recorded above stays
-    # valid whether this runs in the foreground or backgrounded with `&`.
+    # os.execvp replaces this process image (same PID) with ssh -- so the
+    # pid recorded above stays valid whether this runs in the foreground
+    # or backgrounded with `&`.
     os.execvp("ssh", ssh_cmd)
 
 

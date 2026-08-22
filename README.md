@@ -58,14 +58,14 @@ localhost:11435 → SSH tunnel → pod → 127.0.0.1:11434 → Ollama
 
 ## Quick Start
 
-Follow these in order. Everything runs through `scripts/tunnelbox`, a thin wrapper around `runpodctl` — see [How it maps to runpodctl](#how-it-maps-to-runpodctl) if you'd rather run the underlying commands yourself.
+Follow these in order. Everything runs through the `tunnelbox` command (installed in step 3 below), a thin wrapper around `runpodctl` — see [How it maps to runpodctl](#how-it-maps-to-runpodctl) if you'd rather run the underlying commands yourself.
 
 ### 1. Install prerequisites
 
 - A RunPod account with a positive balance.
 - An Ed25519 SSH key pair: `ssh-keygen -t ed25519`.
 - [`runpodctl`](https://github.com/runpod/runpodctl): `wget -qO- cli.runpod.net | sudo bash`
-- Python 3 -- `tunnelbox` itself is a Python script (standard library only, no packages to install), and Python 3 ships by default on virtually every Linux distro and macOS.
+- [`uv`](https://docs.astral.sh/uv/): `curl -LsSf https://astral.sh/uv/install.sh | sh` -- installs the `tunnelbox` command (it'll provision a Python 3 interpreter itself if your system doesn't have one).
 - Docker, only if you want to build your own image instead of the published one.
 
 ### 2. Set your RunPod API key
@@ -85,15 +85,17 @@ git clone https://github.com/CVE-0xSSH/llm-tunnelbox.git
 cd llm-tunnelbox
 
 cp .runpod/config.example .runpod/config
-chmod +x scripts/tunnelbox
+uv tool install --editable .
 ```
+
+`uv tool install --editable .` puts a `tunnelbox` command on your `PATH`, backed directly by this checkout — no rebuild needed after a `git pull` (unless a future update adds a dependency, in which case just re-run the same command). If `tunnelbox` isn't found afterward, run `uv tool update-shell` and restart your terminal.
 
 Defaults work as-is. Edit `.runpod/config` only if you want to change something — every variable is listed in [Command reference](#command-reference).
 
 ### 4. Create the RunPod Template (one-time)
 
 ```bash
-scripts/tunnelbox setup
+tunnelbox setup
 ```
 
 ### 5. Check which GPU to use
@@ -101,7 +103,7 @@ scripts/tunnelbox setup
 GPU stock changes constantly, and the default (`TUNNELBOX_GPU_ID`, RTX 3090) can be temporarily out of stock. Before creating a pod, ask what actually fits your model right now, cheapest and in-stock first:
 
 ```bash
-scripts/tunnelbox gpus qwen3-coder:30b
+tunnelbox gpus qwen3-coder:30b
 ```
 
 ```text
@@ -111,14 +113,14 @@ NVIDIA GeForce RTX 4090  24       0.34  COMMUNITY  yes        High
 NVIDIA A100 80GB PCIe    80       1.19  COMMUNITY  yes        Low
 ```
 
-It figures out the model's real size from Ollama's own registry, adds headroom for context, and lists every RunPod GPU with enough VRAM. Pick a row with `AVAILABLE: yes` and set `TUNNELBOX_GPU_ID` (and `TUNNELBOX_CLOUD_TYPE` if the cheapest option is `COMMUNITY`) in `.runpod/config` accordingly. If it can't detect a model's size, pass it yourself: `scripts/tunnelbox gpus <model> --vram-gb 24`.
+It figures out the model's real size from Ollama's own registry, adds headroom for context, and lists every RunPod GPU with enough VRAM. Pick a row with `AVAILABLE: yes` and set `TUNNELBOX_GPU_ID` (and `TUNNELBOX_CLOUD_TYPE` if the cheapest option is `COMMUNITY`) in `.runpod/config` accordingly. If it can't detect a model's size, pass it yourself: `tunnelbox gpus <model> --vram-gb 24`.
 
 ### 6. Spin up a pod and connect
 
 ```bash
-scripts/tunnelbox create                 # new pod, waits until SSH answers
-scripts/tunnelbox connect &               # opens 127.0.0.1:11435 -> pod's Ollama
-scripts/tunnelbox pull qwen3-coder:30b    # or any other model name
+tunnelbox create                 # new pod, waits until SSH answers
+tunnelbox connect &               # opens 127.0.0.1:11435 -> pod's Ollama
+tunnelbox pull qwen3-coder:30b    # or any other model name
 ```
 
 ### 7. Point your client at it
@@ -130,15 +132,15 @@ scripts/tunnelbox pull qwen3-coder:30b    # or any other model name
 No new pod, no config changes:
 
 ```bash
-scripts/tunnelbox pull deepseek-coder-v2:16b
+tunnelbox pull deepseek-coder-v2:16b
 ```
 
 ### 9. When you're done
 
 ```bash
-scripts/tunnelbox stop      # keeps /workspace (models), stops GPU billing
+tunnelbox stop      # keeps /workspace (models), stops GPU billing
 # or
-scripts/tunnelbox destroy   # terminates the pod, wipes /workspace
+tunnelbox destroy   # terminates the pod, wipes /workspace
 ```
 
 `stop` is for "I'll be back later today." `destroy` is for "I'm done with this experiment."
@@ -229,7 +231,7 @@ Add any other model you `tunnelbox pull` as another entry under `models`.
 ### 3. Open the tunnel before starting OpenCode
 
 ```bash
-scripts/tunnelbox connect &
+tunnelbox connect &
 ```
 
 OpenCode needs `127.0.0.1:11435` to already be answering when it starts.
@@ -254,7 +256,7 @@ Same `opencode.json` -- once step 4 works, this works too, since both read the s
 
 - **Provider/model doesn't show up in `/models`**: almost always the project-vs-global config precedence issue from step 2 -- check for a stray `opencode.json` in the folder you're running `opencode` from.
 - **Nothing happens in `opencode web` even though the TUI worked**: the web UI and desktop app are just a different front end to the same OpenCode server and config -- if step 4 genuinely worked, this is more likely a browser/port issue than a `tunnelbox` or Ollama one. Confirm the tunnel is still open (`curl 127.0.0.1:11435` should say "Ollama is running").
-- **Replies come back but tool use (reading/editing files) is broken or inconsistent**: local models need enough context window for tool-calling to work reliably. The published image now sets `OLLAMA_CONTEXT_LENGTH=32768` by default -- if you built your own image before this change, rebuild it, or set it manually for a running pod: `scripts/tunnelbox ssh "OLLAMA_CONTEXT_LENGTH=32768 ollama serve"`.
+- **Replies come back but tool use (reading/editing files) is broken or inconsistent**: local models need enough context window for tool-calling to work reliably. The published image now sets `OLLAMA_CONTEXT_LENGTH=32768` by default -- if you built your own image before this change, rebuild it, or set it manually for a running pod: `tunnelbox ssh "OLLAMA_CONTEXT_LENGTH=32768 ollama serve"`.
 
 ## Status
 
@@ -268,7 +270,7 @@ A few things worth holding onto in any addition:
 
 - The security posture stays non-negotiable: no inference port exposed publicly, key-only SSH, nothing secret committed.
 - Prefer a vendor's official install script, image, or CLI over reimplementing what they already maintain.
-- Shell scripts (e.g. `entrypoint.sh`) should pass `shellcheck` clean. CLI wrappers like `tunnelbox` are plain Python (standard library only, no dependencies) -- keep new provider/backend wrappers in the same style.
+- Shell scripts (e.g. `entrypoint.sh`) should pass `shellcheck` clean. CLI wrappers like `tunnelbox` are plain Python (standard library only, no dependencies), packaged with a minimal `pyproject.toml` and installed via `uv tool install --editable .` -- keep new provider/backend wrappers in the same style.
 
 Issues and PRs welcome.
 

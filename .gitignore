@@ -19,6 +19,8 @@ id_rsa*
 *.log
 dist/
 build/
+*.egg-info/
+.venv/
 
 # --- OS / editors ---
 .DS_Store
