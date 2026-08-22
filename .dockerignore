@@ -1,0 +1,18 @@
+# Only what the image actually needs should enter the build context:
+# Dockerfile, entrypoint.sh and config/. Everything else stays out.
+.git
+.gitignore
+.dockerignore
+README.md
+LICENSE
+docs/
+scripts/
+*.md
+
+# In case anything sensitive ever ends up in the local working tree
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+.env
+.env.*

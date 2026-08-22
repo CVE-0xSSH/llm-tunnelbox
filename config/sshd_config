@@ -1,0 +1,32 @@
+# Hardened sshd config: key-only auth, root login via public key only.
+# AllowTcpForwarding must stay "yes" — it's what makes `ssh -L 11435:127.0.0.1:11434 ...` work.
+
+Port 22
+AddressFamily inet
+
+HostKey /etc/ssh/ssh_host_rsa_key
+HostKey /etc/ssh/ssh_host_ed25519_key
+
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+
+PasswordAuthentication no
+PermitEmptyPasswords no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+UsePAM no
+
+AllowUsers root
+
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding yes
+GatewayPorts no
+PermitTunnel no
+
+ClientAliveInterval 60
+ClientAliveCountMax 3
+
+LogLevel INFO
+Subsystem sftp /usr/lib/openssh/sftp-server

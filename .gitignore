@@ -1,0 +1,26 @@
+# --- Secrets: must never reach the repo ---
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+*.env
+.env
+.env.*
+!*.env.example
+
+# Local config with RunPod IDs/tokens (API key, network volume id, etc.)
+.runpod/
+*.local.yml
+*.local.yaml
+*.local.json
+
+# --- Build / runtime artifacts ---
+*.log
+dist/
+build/
+
+# --- OS / editors ---
+.DS_Store
+*.swp
+.vscode/
+.idea/
