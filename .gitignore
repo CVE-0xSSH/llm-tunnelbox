@@ -29,3 +29,6 @@ __pycache__/
 *.swp
 .vscode/
 .idea/
+
+# Local architecture-analysis output
+graphify-out/
