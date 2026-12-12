@@ -1,23 +1,3 @@
-# Copy this to .runpod/config (gitignored) and fill in your own values.
-# Then: tunnelbox setup && tunnelbox create && tunnelbox connect
-
-# Defaults to the image this repo publishes. Point it at your own build
-# instead if you want to customize the image (see README Quick Start).
+# Optional environment variables. `up` accepts GPU/cloud/storage directly.
 TUNNELBOX_IMAGE=ghcr.io/cve-0xssh/llm-tunnelbox:latest
-
-# Filled in automatically by `tunnelbox setup` -- leave as-is.
-TUNNELBOX_TEMPLATE_ID=your-template-id
-TUNNELBOX_TEMPLATE_NAME=llm-tunnelbox
-
-TUNNELBOX_GPU_ID="NVIDIA GeForce RTX 3090"
-
-# SECURE (default): RunPod-operated T3/T4 data centers, higher reliability.
-# COMMUNITY: vetted individual providers over a peer-to-peer network, cheaper
-# but with more variable availability. Same SSH hardening either way.
-TUNNELBOX_CLOUD_TYPE=SECURE
-TUNNELBOX_CONTAINER_DISK_GB=20
-TUNNELBOX_VOLUME_GB=100
-
 TUNNELBOX_SSH_KEY=$HOME/.ssh/id_ed25519
-TUNNELBOX_LOCAL_PORT=11435
-TUNNELBOX_REMOTE_PORT=11434

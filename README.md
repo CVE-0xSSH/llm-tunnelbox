@@ -8,209 +8,80 @@ This project exists to make it easy to test and run local LLMs on hardware you d
 
 Not everyone has a GPU powerful enough for today's larger models. Renting one in the cloud solves that, but usually creates a new problem: reaching the inference server securely means manual setup that's easy to get wrong and tedious to repeat every time.
 
-llm-tunnelbox removes that trade-off. It provisions a GPU pod where Ollama only listens on its internal loopback interface, reachable exclusively through a single hardened SSH port. Your own machine connects to it through an encrypted SSH tunnel, so the model behaves as if it were running locally. A CLI (`tunnelbox`) drives the entire lifecycle — create, connect, pull a model, stop, destroy — so testing a new model becomes a matter of minutes: spin up a pod, point your client at it, try it out, and tear it down, with the same security guarantees every time.
+llm-tunnelbox removes that trade-off. It provisions a GPU pod where Ollama only listens on its internal loopback interface, reachable exclusively through a single hardened SSH port. Your own machine connects to it through an encrypted SSH tunnel, so the model behaves as if it were running locally. A CLI (`tunnelbox`) drives the lifecycle: choose a GPU, create a pod, download a model, connect, stop it, and use `runpodctl` directly for broader administration.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    subgraph local["Local machine"]
-        subgraph harness["AI coding harness (OpenCode, Claude Code, ...)"]
-            agents["Agents · MCP servers · Skills · dev tools"]
-        end
-        api["Direct API access<br/>curl · any OpenAI-compatible client"]
-        endpoint["http://127.0.0.1:11435"]
-        harness --> endpoint
-        api --> endpoint
-    end
-
-    endpoint -->|"encrypted SSH tunnel<br/>ssh -L 11435:127.0.0.1:11434"| internet(("Internet"))
-
-    subgraph pod["RunPod GPU Pod"]
-        direction TB
-        ssh["SSH :22<br/>(only exposed port)"]
-        ollama["Ollama<br/>127.0.0.1:11434 (loopback only)"]
-        workspace[("/workspace (persistent)<br/>models")]
-        ssh --> ollama
-        ollama --- workspace
-    end
-
-    internet --> ssh
+  subgraph LOCAL["Local machine"]
+    CLIENT["OpenCode or OpenAI-compatible client"] --> ENDPOINT["http://127.0.0.1:11435"]
+  end
+  ENDPOINT -->|"Encrypted SSH tunnel"| SSH["SSH port 22"]
+  subgraph POD["RunPod GPU Pod"]
+    SSH --> OLLAMA["Ollama on 127.0.0.1:11434"]
+    OLLAMA --- MODELS["Persistent /workspace/ollama/models"]
+  end
 ```
 
-Everything on the local side runs on your own machine, and it's not limited to one tool: the tunnel can be pointed at different AI coding harnesses, along with everything each one brings with it — agents, MCP servers, Skills. Not every harness connects the same way, though — some have specific requirements. OpenCode speaks the same OpenAI-compatible protocol Ollama exposes, so it connects directly with no extra setup, which is why it's the one we recommend and document here (see [OpenCode](#opencode) below). A harness built around a different protocol, like Claude Code, needs a small translation proxy in between.
+The local port is never exposed beyond your machine. On the Pod, port 11434 is not published; the custom image publishes only SSH and stores downloaded models in `/workspace`.
 
-The project is just as compatible with direct API access, no harness involved: the tunnel exposes Ollama's API on `127.0.0.1:11435`, so `curl`, a script, or any OpenAI-compatible client can talk to it directly:
+## Prerequisites
 
-```text
-localhost:11435 → SSH tunnel → pod → 127.0.0.1:11434 → Ollama
-```
+Before starting, you need:
 
-## Design principles
+- A RunPod account with credit and an API key.
+- `runpodctl` 2.11 or newer. Install it from the [official releases](https://github.com/runpod/runpodctl/releases), then authenticate with `runpodctl doctor` or `RUNPOD_API_KEY`.
+- OpenSSH and an Ed25519 key pair:
 
-- Ollama binds to `127.0.0.1:11434` only, never exposed as an HTTP/TCP port. Reachable only via the SSH tunnel.
-- Only port 22 is exposed, via RunPod's direct TCP mapping.
-- SSH: Ed25519 only, password auth disabled, root login via public key only.
-- No secrets in the image or in git; public key injected via env var at pod start.
-- No model baked into the image — `/workspace` holds models/data, separate from the image.
-- Reproducible across GPU types (3090, 4090, A5000, A6000, ...).
-- Not hard-coupled to Ollama or Qwen — same pattern extensible to other backends (e.g. vLLM).
+  ```bash
+  ssh-keygen -t ed25519
+  ```
 
-## Quick Start
+- Python 3.9+ and [uv](https://docs.astral.sh/uv/).
+- [OpenCode](https://opencode.ai/) if that is your client.
 
-Follow these in order. Everything runs through the `tunnelbox` command (installed in step 3 below), a thin wrapper around `runpodctl` — see [How it maps to runpodctl](#how-it-maps-to-runpodctl) if you'd rather run the underlying commands yourself.
-
-### 1. Install prerequisites
-
-- A RunPod account with a positive balance.
-- An Ed25519 SSH key pair: `ssh-keygen -t ed25519`.
-- [`runpodctl`](https://github.com/runpod/runpodctl): `wget -qO- cli.runpod.net | sudo bash`
-- [`uv`](https://docs.astral.sh/uv/): `curl -LsSf https://astral.sh/uv/install.sh | sh` -- installs the `tunnelbox` command (it'll provision a Python 3 interpreter itself if your system doesn't have one).
-- Docker, only if you want to build your own image instead of the published one.
-
-### 2. Set your RunPod API key
-
-Get it from `runpod.io/console/user/settings`, then:
-
-```bash
-export RUNPOD_API_KEY=your-key-here
-```
-
-Add that line to `~/.bashrc` (or your shell profile) so it persists across terminals. This is the only way to authenticate `runpodctl` for scripted use — `runpodctl doctor` just diagnoses your CLI setup, it doesn't accept a key.
-
-### 3. Clone and configure
+Install tunnelbox from this checkout:
 
 ```bash
 git clone https://github.com/CVE-0xSSH/llm-tunnelbox.git
 cd llm-tunnelbox
-
-cp .runpod/config.example .runpod/config
 uv tool install --editable .
 ```
 
-`uv tool install --editable .` puts a `tunnelbox` command on your `PATH`, backed directly by this checkout — no rebuild needed after a `git pull` (unless a future update adds a dependency, in which case just re-run the same command). If `tunnelbox` isn't found afterward, run `uv tool update-shell` and restart your terminal.
+`--editable` means later changes in this checkout are immediately used. Optional environment variables are documented in [.runpod/config.example](.runpod/config.example): `TUNNELBOX_IMAGE` selects an image and `TUNNELBOX_SSH_KEY` selects a private SSH key.
 
-Defaults work as-is. Edit `.runpod/config` only if you want to change something — every variable is listed in [Command reference](#command-reference).
+## Quick start
 
-### 4. Create the RunPod Template (one-time)
-
-```bash
-tunnelbox setup
-```
-
-### 5. Check which GPU to use
-
-GPU stock changes constantly, and the default (`TUNNELBOX_GPU_ID`, RTX 3090) can be temporarily out of stock. Before creating a pod, ask what actually fits your model right now, cheapest and in-stock first:
+### 1. Find an available GPU
 
 ```bash
 tunnelbox gpus qwen3-coder:30b
 ```
 
-```text
-GPU_ID                   VRAM_GB  $/HR  CLOUD      AVAILABLE  STOCK
-NVIDIA GeForce RTX 3090  24       0.22  COMMUNITY  NO         None
-NVIDIA GeForce RTX 4090  24       0.34  COMMUNITY  yes        High
-NVIDIA A100 80GB PCIe    80       1.19  COMMUNITY  yes        Low
-```
-
-It figures out the model's real size from Ollama's own registry, adds headroom for context, and lists every RunPod GPU with enough VRAM. Pick a row with `AVAILABLE: yes` and set `TUNNELBOX_GPU_ID` (and `TUNNELBOX_CLOUD_TYPE` if the cheapest option is `COMMUNITY`) in `.runpod/config` accordingly. If it can't detect a model's size, pass it yourself: `tunnelbox gpus <model> --vram-gb 24`.
-
-### 6. Spin up a pod and connect
+The command looks up Ollama model weights, adds approximately 20% for context/KV-cache overhead, and lists offers with available GPUs first and then by price. The estimate is useful for filtering, not a guarantee that a model, context length, and workload will fit. Use an explicit requirement if needed:
 
 ```bash
-tunnelbox create                 # new pod, waits until SSH answers
-tunnelbox connect &               # opens 127.0.0.1:11435 -> pod's Ollama
-tunnelbox pull qwen3-coder:30b    # or any other model name
+tunnelbox gpus qwen3-coder:30b --vram-gb 24
 ```
 
-If you already know which model you want, `tunnelbox create --model qwen3-coder:30b` pulls it for you right after the pod comes up, so you can skip the separate `pull` call above. It's entirely optional -- plain `tunnelbox create` still gives you an empty pod with nothing preinstalled, same as before.
+### 2. Start a private inference Pod
 
-### 7. Point your client at it
-
-`http://127.0.0.1:11435` — see [OpenCode](#opencode) below.
-
-### 8. Swap models any time
-
-No new pod, no config changes:
+Copy a GPU name from the output and run:
 
 ```bash
-tunnelbox pull deepseek-coder-v2:16b
+tunnelbox up qwen3-coder:30b \
+  --gpu "NVIDIA GeForce RTX 3090" \
+  --cloud SECURE
 ```
 
-### 9. When you're done
+`up` assigns the new Pod a unique `tunnelbox-...` name and uses RunPod's native `pod create --wait`, which waits for an SSH banner. Tunnelbox then pulls the selected model into `/workspace`, confirms that Ollama is responding, and creates the local SSH tunnel. If the model download fails, it stops the newly-created Pod so it does not keep incurring GPU charges.
 
-```bash
-tunnelbox stop      # keeps /workspace (models), stops GPU billing
-# or
-tunnelbox destroy   # terminates the pod, wipes /workspace
-```
+Add `--volume-gb 200` when the default 100 GB is insufficient. Use `--cloud COMMUNITY` only after reading the trust and networking notes below; the CLI requests a public IP there because RunPod needs it for the SSH readiness check.
 
-`stop` is for "I'll be back later today." `destroy` is for "I'm done with this experiment."
+### 3. Configure and use OpenCode
 
-### Command reference
-
-| Command | What it does |
-|---|---|
-| `tunnelbox setup` | Create (or reuse) the RunPod Template for the configured image |
-| `tunnelbox create [--model <model>]` | Create a pod from the template, block until SSH is reachable; with `--model`, pulls it right after |
-| `tunnelbox start [id]` | Start a stopped pod (tracked id if omitted) |
-| `tunnelbox stop [id]` | Stop a running pod (keeps `/workspace`) |
-| `tunnelbox status [id]` | Show status and cost/hr |
-| `tunnelbox pods` | List every pod in your account, with status and cost/hr |
-| `tunnelbox gpus <model> [--vram-gb N]` | List RunPod GPUs that fit a model, cheapest and in-stock first |
-| `tunnelbox connect [id]` | Open the SSH tunnel to Ollama |
-| `tunnelbox tunnels` | List active SSH tunnels opened by `connect` (pid, pod, ports) |
-| `tunnelbox disconnect [pid\|id]` | Stop a tunnel (by pid or pod id; no arg needed if only one is open) |
-| `tunnelbox pull <model> [id]` | `ollama pull <model>` on the pod |
-| `tunnelbox models [id]` | `ollama list` on the pod |
-| `tunnelbox ssh [cmd...]` | Run a command on the pod, or open a shell |
-| `tunnelbox destroy [id]` | Terminate the pod (irreversible: wipes `/workspace`) |
-
-Commands that take `[id]` fall back to whichever pod id `tunnelbox create` last wrote to `.runpod/pod_id`.
-
-**Running more than one pod:** `tunnelbox` only tracks the single most recent pod (`.runpod/pod_id` gets overwritten on every `create`). Running several at once still works -- every command accepts an explicit `[id]` -- but the zero-argument convenience (`tunnelbox stop` with no id, etc.) always targets whichever one you created last. If you only ever run one pod at a time, which is the common case this tool is built around, you won't notice this at all. See every pod you have with `tunnelbox pods`, and pass an id explicitly when you need to: `tunnelbox stop <id>`.
-
-Each `tunnelbox connect` you run is tracked as its own tunnel, independent of pods -- `tunnelbox tunnels` lists every one currently open (pid, pod, local/remote port, and a log file path), and `tunnelbox disconnect [pid|id]` closes a specific one without you having to hunt down and kill the SSH process yourself (it also deletes that tunnel's log). With only one tunnel open, plain `tunnelbox disconnect` closes it; with more than one, it'll ask you to specify which.
-
-`connect` never lets ssh write to your terminal directly -- its own output (host-key notices, connection errors) goes to `.runpod/tunnel-<pid>.log` instead. This is deliberate: a backgrounded ssh (`tunnelbox connect &`) that writes straight to the terminal can get stopped by the shell (`SIGTTOU`) the moment it tries, which looks exactly like a hung tunnel -- alive in `ps`, but not actually forwarding anything. If `curl 127.0.0.1:11435` ever fails right after connecting, check that log file first.
-
-`.runpod/config` variables: `TUNNELBOX_IMAGE`, `TUNNELBOX_SSH_KEY`, `TUNNELBOX_GPU_ID`, `TUNNELBOX_CLOUD_TYPE` (`SECURE` or `COMMUNITY`, see [Cost notes](#cost-notes)), `TUNNELBOX_CONTAINER_DISK_GB`, `TUNNELBOX_VOLUME_GB`, `TUNNELBOX_LOCAL_PORT`, `TUNNELBOX_REMOTE_PORT`, `TUNNELBOX_TEMPLATE_NAME`, `TUNNELBOX_TEMPLATE_ID` (filled in automatically by `setup`).
-
-### How it maps to runpodctl
-
-`llm-tunnelbox` doesn't replace `runpodctl` — it wraps it. These are the exact calls `tunnelbox` makes on your behalf, so you can run any of them yourself if you'd rather:
-
-| tunnelbox command | Underlying runpodctl call |
-|---|---|
-| `tunnelbox setup` | `runpodctl template create --name ... --image ... --ports "22/tcp" --port-labels "22=ssh" --env '{"PUBLIC_KEY":"..."}' --container-disk-in-gb ... --volume-in-gb ... --volume-mount-path /workspace` |
-| `tunnelbox create [--model <model>]` | `runpodctl pod create --template-id <id> --gpu-id "..." --cloud-type SECURE --wait`, then `ollama pull <model>` over SSH if `--model` was given |
-| `tunnelbox pods` | `runpodctl pod list -a` |
-| `tunnelbox connect` | `ssh -L 11435:127.0.0.1:11434 root@<pod-ip> -p <pod-port>` (endpoint from `runpodctl ssh info`) |
-| `tunnelbox pull <model>` | `ollama pull <model>` over that same SSH connection |
-
-### Cost notes
-
-- A `Running` pod bills GPU-hours whether or not you're actively using it — `stop` or `destroy` when you're not.
-- `stop` keeps `/workspace`, including the SSH host key identity — no "host key changed" warning on the next connect, though the public IP/port can still change (re-run `tunnelbox connect`).
-- `destroy` wipes `/workspace` and the host identity — the next `create` starts from zero, which is expected: it's a genuinely new pod.
-- `TUNNELBOX_CLOUD_TYPE=COMMUNITY` (default: `SECURE`) trades RunPod's own T3/T4 data centers for cheaper, vetted individual providers on a peer-to-peer network — lower price, more variable availability. Security posture is unaffected either way: it's set entirely by this image and entrypoint, not by who operates the physical machine.
-- GPU stock changes constantly — a specific model (like the RTX 3090 default) can be temporarily unavailable. `tunnelbox gpus <model>` (step 5 above) shows every GPU that fits, its price, and whether it's in stock right now; the raw data comes from `runpodctl gpu list --include-unavailable -o json`.
-
-## OpenCode
-
-### 1. Install it (if you haven't)
-
-```bash
-curl -fsSL https://opencode.ai/install | bash
-```
-
-The binary lands in `~/.opencode/bin`, which isn't on `PATH` by default. Add it: `export PATH="$HOME/.opencode/bin:$PATH"` (and to `~/.bashrc` so it persists).
-
-### 2. Add the provider to your config
-
-Where the config file goes matters: OpenCode reads a **project** `opencode.json` (in whatever folder you run `opencode` from) before your **global** one at `~/.config/opencode/opencode.json` -- if a project folder already has its own `opencode.json` (even an empty one, or one left over from `/init`), it silently shadows the global config and your provider won't show up. Pick one location and make sure nothing else overrides it.
-
-For most people, the global path is the right place -- it applies everywhere, not just one project:
+Add this provider to `~/.config/opencode/opencode.json` (or your project's `opencode.json`):
 
 ```json
 {
@@ -218,10 +89,8 @@ For most people, the global path is the right place -- it applies everywhere, no
   "provider": {
     "runpod-ollama": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "RunPod (Ollama tunnel)",
-      "options": {
-        "baseURL": "http://127.0.0.1:11435/v1"
-      },
+      "name": "RunPod Ollama tunnel",
+      "options": { "baseURL": "http://127.0.0.1:11435/v1" },
       "models": {
         "qwen3-coder:30b": { "name": "qwen3-coder:30b" }
       }
@@ -230,54 +99,73 @@ For most people, the global path is the right place -- it applies everywhere, no
 }
 ```
 
-Add any other model you `tunnelbox pull` as another entry under `models`.
-
-### 3. Open the tunnel before starting OpenCode
-
-```bash
-tunnelbox connect &
-```
-
-OpenCode needs `127.0.0.1:11435` to already be answering when it starts.
-
-### 4. Verify it in the terminal first
+Then start OpenCode and select the provider/model:
 
 ```bash
 opencode
 ```
 
-`/models` -> pick "RunPod (Ollama tunnel)" -> pick `qwen3-coder:30b`. Send a message and confirm you get an actual response before trying anything else -- this isolates a config problem from anything about the web UI or desktop app specifically.
+A project-level `opencode.json` takes precedence over the global file. If the provider does not appear, check for a project config that is shadowing the global one.
 
-### 5. Then, if you want, the web UI or desktop app
+### 4. Check cost and stop when finished
 
 ```bash
-opencode web
+tunnelbox status
+tunnelbox down
 ```
 
-Same `opencode.json` -- once step 4 works, this works too, since both read the same config and go through the same OpenCode server process.
+`down` closes the managed SSH connection and stops the Pod. It preserves `/workspace`, including downloaded models, but a running Pod bills even when idle.
 
-### Troubleshooting
+## Command reference
 
-- **Provider/model doesn't show up in `/models`**: almost always the project-vs-global config precedence issue from step 2 -- check for a stray `opencode.json` in the folder you're running `opencode` from.
-- **Nothing happens in `opencode web` even though the TUI worked**: the web UI and desktop app are just a different front end to the same OpenCode server and config -- if step 4 genuinely worked, this is more likely a browser/port issue than a `tunnelbox` or Ollama one. Confirm the tunnel is still open (`curl 127.0.0.1:11435` should say "Ollama is running").
-- **Replies come back but tool use (reading/editing files) is broken or inconsistent**: local models need enough context window for tool-calling to work reliably. The published image now sets `OLLAMA_CONTEXT_LENGTH=32768` by default -- if you built your own image before this change, rebuild it, or set it manually for a running pod: `tunnelbox ssh "OLLAMA_CONTEXT_LENGTH=32768 ollama serve"`.
+```text
+tunnelbox gpus <model> [--vram-gb N]
+tunnelbox up <model> --gpu <gpu> [--cloud SECURE|COMMUNITY] [--volume-gb N]
+tunnelbox connect [pod-id]
+tunnelbox status [pod-id]
+tunnelbox down [pod-id]
+```
 
-## Status
+`connect` opens a tunnel to an existing Pod after checking that Ollama responds. It is useful after a local restart or after manually starting a stopped Pod:
 
-Validated end-to-end: image build, SSH hardening, entrypoint, local + live pod tests, Stop→Start and Destroy→Recreate persistence behavior, `tunnelbox` CLI, and OpenCode consuming a model through the tunnel with tools working.
+```bash
+runpodctl pod start <pod-id>
+tunnelbox connect <pod-id>
+```
 
-## Contributing
+The utility does not automatically reuse stopped Pods from `up`; this is intentional until it can verify GPU, image, storage, and model compatibility without guessing. Use `runpodctl` directly for broader Pod administration, logs, volumes, or destructive deletion.
 
-This started as one backend (Ollama) on one provider (RunPod), but it's not meant to stay that narrow. Adding a new inference backend (vLLM, llama.cpp, ...) or a new GPU provider should follow the same shape already used here: a minimal image built from the backend's official install method, SSH hardened the same way, an entrypoint that behaves correctly as PID 1, and a CLI wrapper around whatever official API or CLI the provider ships — never a scraped or unofficial one.
+## Security and trust model
 
-A few things worth holding onto in any addition:
+- Ollama is bound to `127.0.0.1:11434` inside the Pod. No inference HTTP port is exposed publicly.
+- SSH allows public-key authentication only. The client uses `BatchMode`, `IdentitiesOnly`, disabled GSSAPI, persistent hashed `known_hosts`, and Trust On First Use host-key verification.
+- Verify a new host fingerprint through a trusted RunPod channel if an active network attacker is in scope.
+- The SSH tunnel encrypts traffic in transit. It does **not** prevent the physical GPU host operator from accessing prompts, outputs, models, or memory. Do not describe Community Cloud as confidential computing.
+- Secure Cloud uses RunPod-operated data centers. Community Cloud can be cheaper but has a different infrastructure trust boundary, variable availability, and sometimes no routable SSH mapping.
 
-- The security posture stays non-negotiable: no inference port exposed publicly, key-only SSH, nothing secret committed.
-- Prefer a vendor's official install script, image, or CLI over reimplementing what they already maintain.
-- Shell scripts (e.g. `entrypoint.sh`) should pass `shellcheck` clean. CLI wrappers like `tunnelbox` are plain Python (standard library only, no dependencies), packaged with a minimal `pyproject.toml` and installed via `uv tool install --editable .` -- keep new provider/backend wrappers in the same style.
+The Docker image remains custom because no RunPod-native Ollama template was verified to combine GPU-ready Ollama, persistent model storage, a loopback-only inference API, and no unnecessary public service.
 
-Issues and PRs welcome.
+## Cost, persistence, and failures
+
+- A running Pod is billable per hour. Run `tunnelbox down` after each session.
+- Stopping preserves `/workspace`; deleting a Pod intentionally discards it. Use `runpodctl pod delete <pod-id>` only when you accept losing stored models.
+- `runpodctl pod create --wait` timing out or being interrupted can still leave a billable Pod. Run `runpodctl pod list` before retrying.
+- For startup failures, inspect `runpodctl pod logs <pod-id>`. For a stopped Pod, start it with `runpodctl pod start <pod-id>` and reconnect with `tunnelbox connect <pod-id>`.
+
+## Migration from the previous CLI
+
+The old `setup`, `create`, `start`, `stop`, `pods`, `tunnels`, `disconnect`, `pull`, `models`, `ssh`, and `destroy` commands are removed. Their supported replacement is the five-command workflow above; use the official `runpodctl` CLI for operations outside that narrow workflow.
+
+## Validation without billing
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONPATH=src python3 -m tunnelbox --help
+runpodctl pod create --help
+```
+
+The test suite does not provision a Pod. This refactor was checked against locally installed `runpodctl 2.11.0`; inspect `runpodctl pod create --help` before a live run because provider flags and JSON schemas can evolve.
 
 ## License
 
-GPL-3.0 — see [LICENSE](./LICENSE).
+GPL-3.0 — see [LICENSE](LICENSE).
